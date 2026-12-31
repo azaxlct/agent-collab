@@ -250,7 +250,7 @@ for (const [spec, help] of Object.entries({
   'receive <id> <version> <actor> <evidence>': '登记接收方实际收件依据',
   'claim <id> <version> <actor> <evidence>': '登记接收方认领依据',
   'begin <id> <version> <actor> <evidence>': '登记接收方开始处理的依据',
-  'request-supplement <id> <version> <reason>': '登记退补原因，保留结果，不发出新任务',
+  'request-supplement <id> <version> <reason>': '在 receipt-gate 登记前退补，保留结果，不发出新任务',
   'approval <id> <version> <source>': '明确需要本人审核，来源为 codex、dot 或 muse',
   'hold <id> <version> <reason>': '暂停并保留原因',
   'resume-unstarted <id> <version> <reason>': '获准后按未执行证据恢复一次',
@@ -259,7 +259,7 @@ for (const [spec, help] of Object.entries({
   'gate <id> <version> <observation>': '取件前登记',
   'verify <id> <version> <observation>': '发送取件请求前复查',
   'sent <id> <version>': '确认取件请求已发',
-  'receipt-gate <id> <version> <observation>': '请求签收前登记',
+  'receipt-gate <id> <version> <observation>': '登记签收请求，成功后即使未发送也不能退补',
   'receipt-verify <id> <version> <observation>': '发送签收请求前复查',
   'receipt-sent <id> <version>': '确认签收请求已发'
 })) {

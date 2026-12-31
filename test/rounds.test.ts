@@ -200,7 +200,7 @@ test('三轮串行交接保留首份交付、退补原因和补件，暂停重�
   assert.deepEqual(board().problems, [])
 })
 
-test('暂停、在途签收请求和同号临时件阻止退补', (t) => {
+test('暂停和同号临时件阻止退补，清除阻塞且未登记签收时可退补', (t) => {
   const { file, board, task, issue, create, act, deliver } = fixture(t)
   create('one')
   deliver('one', '首份')
@@ -210,12 +210,34 @@ test('暂停、在途签收请求和同号临时件阻止退补', (t) => {
   writeFileSync(file('one.receipt.part'), '')
   assert.throws(() => act('one', 'request-supplement', '补齐'), rejected)
   rmSync(file('one.receipt.part'))
-  issue({ op: 'assist', id: 'one', version: task('one').version, stage: 'receipt-gate',
-    facts: { target: 'dot', dedicated: true, loggedIn: true, idle: true, background: true,
-      unchanged: true, input: 'empty' } })
-  assert.equal(task('one').receiptDelivery, 'review')
-  assert.throws(() => act('one', 'request-supplement', '补齐'), rejected)
-  assert.equal(task('one').status, 'receipt')
+  assert.equal(task('one').receiptDelivery, undefined)
+  act('one', 'request-supplement', '补齐')
+  assert.equal(task('one').status, 'returned')
+})
+
+test('签收请求一经登记即不能退补，尚未填写、尚未点击及确认发送都保留原结果', (t) => {
+  const { task, issue, create, act, deliver, restart } = fixture(t)
+  create('one')
+  deliver('one', '首份')
+  const check = (stage: string, input: string) =>
+    issue({ op: 'assist', id: 'one', version: task('one').version, stage,
+      facts: { target: 'dot', dedicated: true, loggedIn: true, idle: true, background: true,
+        unchanged: true, input } })
+  const blocked = (delivery: string) => {
+    const before = task('one')
+    assert.equal(before.status, 'receipt')
+    assert.equal(before.receiptDelivery, delivery)
+    assert.throws(() => act('one', 'request-supplement', '补齐'), /已经登记，即使尚未发送也不能退补/)
+    assert.deepEqual(task('one'), before)
+  }
+  check('receipt-gate', 'empty')
+  blocked('review')
+  check('receipt-verify', 'matches')
+  blocked('verified')
+  act('one', 'receipt-sent')
+  blocked('sent')
+  restart()
+  blocked('sent')
 })
 
 test('上轮写入中禁止续单，祖先原件冲突和迟到回执不能放行下一轮投递或改写退补', (t) => {

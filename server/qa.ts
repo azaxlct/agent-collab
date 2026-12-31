@@ -7,7 +7,7 @@ import { maxPackageBytes } from './files.ts'
 import { readSource } from './material-files.ts'
 import { fileKey, type FileOptions, materialRoot, sha256 } from './pack.ts'
 import type { Service } from './service.ts'
-import { hash, Invalid, requireState } from './protocol.ts'
+import { hash, Invalid, requireState, supplementGuidance } from './protocol.ts'
 import { type compareQaAgreement, verifyQaEvidence } from './qa-evidence.ts'
 
 const projectId = 'yakusokux-qa'
@@ -76,7 +76,7 @@ async function checkReturn(origin: string, snapshot: { instance: string; revisio
   const guidance = !lock ? '紧邻退补单没有可核实的锁定预期，请回原单核对，勿借用其他轮的预期。'
     : changed ? '约定范围或计划已变，不能直接套用原预期。回原单核对新问题、复核资格和授权。'
     : !comparable ? '缺少可核实的原范围或计划，请回原单人工核对，不能自动引用原预期。'
-    : '获准后回原单核实是否同一接收人、预期覆盖及退补范围。仅在都确认后，普通续单可引用此 context，只写获准缺项。'
+    : '获准后回原单核实是否同一接收人、预期覆盖及退补范围。仅在都确认后，普通续单可引用此 context。' + supplementGuidance
   return {
     action: 'check-return', id: parent.id, version: parent.version, from: parent.from,
     round: parent.context!.round, materialVersion: parent.context!.materialVersion,

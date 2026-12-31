@@ -476,6 +476,9 @@ test('按外部编号只读查轮次，收件和补件保留原进度，导出�
   const supplement = 'private-note · 第二段\n\n![link](https://example.invalid/)'
   const result = await call('request-supplement', 'first', '7', supplement)
   assert.equal(result.status, 'returned')
+  assert.equal(result.next, 'stop')
+  assert.match(result.guidance, /必要前提、排除条件/)
+  assert.doesNotMatch(JSON.stringify(result), /private-|example.invalid/)
   const previous = await call('show', 'first')
   assert.equal(previous.decision, null)
   assert.equal(previous.nextId, null)

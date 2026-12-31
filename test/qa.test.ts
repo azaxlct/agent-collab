@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test, { type TestContext } from 'node:test'
 import { serve } from '../server/http.ts'
+import { assist } from '../server/assist.ts'
 import { report as queryTask } from '../server/report.ts'
 import { lockedExpectation } from '../server/context.ts'
 import { verifyQaEvidence } from '../server/qa-evidence.ts'
@@ -664,6 +665,7 @@ for (const withFile of [false, true]) test('已看过原件的接收方只补获
   assert.equal(checked.context.parentResultHash, parent.resultHash)
   assert.equal(checked.context.parentId, parent.id)
   assert.equal(checked.context.kind, 'supplement')
+  assert.match(checked.guidance, /必要前提、排除条件/)
   assert.ok(!('brief' in checked) && !('reviewHash' in checked) && !('body' in checked))
   const hidden = /private-|模拟预期|独立依据|PARTIAL|REVIEW_REQUIRED|\.json|\.bin/
   assert.doesNotMatch(JSON.stringify(checked), hidden)
@@ -728,8 +730,42 @@ for (const withFile of [false, true]) test('已看过原件的接收方只补获
   assert.doesNotMatch(exported.markdown, /private-|模拟预期|独立依据/)
   f.issue({ op: 'action', id: 'fix', action: 'prepare', version: child().version })
   assert.match(child().prompt, /parentExpectedHash/)
+  assert.match(child().prompt, /缺少影响判断的前提/)
   assert.doesNotMatch(child().prompt, /private-|模拟预期|独立依据/)
   assert.equal(f.state().tasks.length, 2)
+  const act = (action: string, text?: string) =>
+    f.issue({ op: 'action', id: 'fix', version: child().version, action, text })
+  act('sent')
+  if (withFile) {
+    const digest = sha(readFileSync(join(f.exchange, 'fix.asset-one.bin')))
+    f.issue({ op: 'material', id: 'fix', version: child().version, action: 'read', actor: 'muse', key: 'one', text: digest })
+  }
+  act('complete', 'private-correction')
+  const receiptStep = (verb: string, input?: string) => assist([verb, 'fix', String(child().version),
+    ...(input ? [JSON.stringify({ target: 'dot', dedicated: true, loggedIn: true, idle: true,
+      background: true, unchanged: true, input })] : [])], Number(new URL(f.app.url).port))
+  const gate = await receiptStep('receipt-gate', 'empty')
+  assert.ok(gate && 'prompt' in gate && gate.prompt && gate.next === 'fill-once')
+  assert.match(gate.prompt, /排除条件.*缺少决定性前提时停止/)
+  assert.doesNotMatch(gate.prompt, /private-|模拟预期|独立依据|first\.input/)
+  assert.equal(gate.prompt.includes('fix.inputs.json'), withFile)
+  const verified = await receiptStep('receipt-verify', 'matches')
+  assert.ok(verified && 'next' in verified && verified.next === 'submit-once')
+  await receiptStep('receipt-sent')
+  assert.equal(child().status, 'receipt')
+  assert.equal(child().receiptDelivery, 'sent')
+  // Simulated signer in the temporary workspace. Only a matching receipt
+  // completes this round. Reconciliation must leave the returned parent alone.
+  writeFileSync(join(f.exchange, 'fix.receipt.json'), json({
+    resultHash: child().resultHash, decision: 'accept', reason: '合成核验仅补正第 2 行'
+  }), { flag: 'wx' })
+  f.issue({ op: 'scan' })
+  assert.equal(child().status, 'accepted')
+  const accepted = child()
+  await f.restart()
+  assert.deepEqual(child(), accepted)
+  assert.equal(f.state().problems.length, 0)
+  assert.deepEqual(f.current(), parent)
 })
 
 test('补正前核验退补单、预期、实读材料和原结果，不能用任一旧值自证', async t => {

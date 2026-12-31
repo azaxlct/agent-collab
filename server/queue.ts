@@ -417,8 +417,10 @@ export class Queue {
     }
     switch (action) {
       case 'request-supplement': {
-        requireState(t.status === 'receipt' && t.resultHash && !t.receiptDelivery && !row.stagedReceipt,
-          '须有待签收的结果且没有在途签收请求')
+        requireState(t.status === 'receipt' && t.resultHash && !row.stagedReceipt,
+          '须有待签收的结果且没有暂存决定')
+        requireState(!t.receiptDelivery,
+          '签收请求已经登记，即使尚未发送也不能退补。请核对原会话和回执，不要重复请求')
         requireState(t.context && t.context.round < t.context.maxRounds, '没有关联或剩余轮次，不能退补')
         t.reason = content(data.text, '补件要求', decisionReasonLimit)
         t.status = 'returned'
