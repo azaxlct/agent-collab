@@ -1,0 +1,41 @@
+name: Agent Collab Bark
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: 提醒类型
+        type: choice
+        required: true
+        options: [test, review, blocked]
+        default: test
+      source:
+        description: 提醒来源（测试请选择 workspace）
+        type: choice
+        required: true
+        options: [workspace, codex, dot, muse]
+        default: workspace
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/bark.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.19.0'
+          package-manager-cache: false
+      - name: 发送一次 Bark 提醒
+        run: node scripts/bark.mjs
+        env:
+          BARK_URL_AND_KEY: ${{ secrets.BARK_URL_AND_KEY }}
+          COLLAB_KIND: ${{ inputs.kind }}
+          COLLAB_SOURCE: ${{ inputs.source }}
