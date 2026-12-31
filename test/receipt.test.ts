@@ -62,6 +62,7 @@ function setup(t: TestContext) {
     pause: (paused: boolean) => issue({ op: 'pause', revision: board().revision, paused }),
     gate: (facts: object = idle) => issue({ op: 'assist', stage: 'receipt-gate', facts }),
     verify: (facts: object = matches) => issue({ op: 'assist', stage: 'receipt-verify', facts }),
+    resumeReceipt: (facts: object) => issue({ op: 'assist', stage: 'resume-receipt', facts }),
     result(valid = true) {
       writeFileSync(
         resultFile,
@@ -126,7 +127,22 @@ test('签收命令只提示原发起方，核对与确认已发送各一次，�
       assert.equal(verified.prompt, undefined)
       assert.equal(state().receiptDelivery, 'verified')
       await assert.rejects(cli('receipt-verify', id, verified.version, { ...matches, target: from }))
-      const sent = await cli('receipt-sent', id, verified.version)
+      let submitVersion = verified.version
+      if (from === 'muse') {
+        app.service.command({ op: 'action', action: 'hold', id, version: verified.version, text: '点击前停止' })
+        const facts = { ...matches, target: from, inputHash, resultHash: initial.resultHash,
+          confirmedUnsent: true, ownerConfirmed: true }
+        const held = state()
+        const resumed = await cli('resume-receipt', id, held.version, facts)
+        assert.deepEqual(resumed, { id, version: held.version + 1, status: 'receipt', next: 'stop' })
+        await assert.rejects(cli('resume-receipt', id, held.version, facts))
+        await assert.rejects(cli('receipt-gate', id, resumed.version, { ...idle, target: from }))
+        const checked = await cli('receipt-verify', id, resumed.version, { ...matches, target: from })
+        assert.equal(checked.next, 'submit-once')
+        assert.equal(checked.prompt, undefined)
+        submitVersion = checked.version
+      }
+      const sent = await cli('receipt-sent', id, submitVersion)
       assert.equal(sent.next, 'stop')
       assert.equal(sent.status, 'receipt')
       assert.equal(state().receiptDelivery, 'sent')
@@ -144,6 +160,58 @@ test('签收命令只提示原发起方，核对与确认已发送各一次，�
   } finally {
     await app.close()
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('点击前被打断的签收请求只允许复核原稿一次，不再填入，仍需新鲜的提交前观察', (t) => {
+  const f = setup(t)
+  f.result()
+  const { inputHash, resultHash } = f.gate()
+  const proof = { ...matches, inputHash, resultHash, ownerConfirmed: true, confirmedUnsent: true }
+  f.verify()
+  f.action('hold', '点击前停止')
+  f.reopen()
+  const saved = f.task()
+  for (const bad of [{ ownerConfirmed: false }, { confirmedUnsent: false }, { inputHash: '' },
+    { resultHash: '' }, { input: 'empty' }, { input: 'draft' }, { idle: false }, { target: 'muse' },
+    { unchanged: false }, { needsApproval: true }, { background: false }]) {
+    assert.throws(() => f.resumeReceipt({ ...proof, ...bad }))
+    assert.deepEqual(f.task(), saved)
+  }
+  f.pause(true)
+  assert.throws(() => f.resumeReceipt(proof))
+  f.pause(false)
+  const ready = f.resumeReceipt(proof)
+  assert.equal(ready.status, 'receipt')
+  assert.equal(ready.receiptDelivery, 'review')
+  assert.equal(ready.holdInfo, undefined)
+  assert.throws(() => f.gate())
+  assert.throws(() => f.action('receipt-sent'))
+  assert.equal(f.verify().receiptDelivery, 'verified')
+  f.action('hold', '再次中断')
+  f.reopen()
+  assert.throws(() => f.resumeReceipt(proof))
+})
+
+test('未核对、已经发送、已有回执或正在写入时均不接受原稿恢复', (t) => {
+  for (const kind of ['review', 'sent', 'staged', 'part', 'expired']) {
+    const f = setup(t)
+    f.result()
+    const { inputHash, resultHash, resultFile } = f.gate()
+    if (kind !== 'review') f.verify()
+    if (kind === 'sent') f.action('receipt-sent')
+    f.action('hold', '中断')
+    if (kind === 'staged') f.receipt()
+    if (kind === 'part') writeFileSync(join(resultFile, '..', draft.id + '.receipt.part'), 'pending')
+    const proof = { ...matches, inputHash, resultHash, ownerConfirmed: true, confirmedUnsent: true }
+    if (kind === 'expired') {
+      f.resumeReceipt(proof)
+      f.advance(120000)
+      assert.equal(f.verify().status, 'held')
+    } else {
+      assert.throws(() => f.resumeReceipt(proof))
+      assert.equal(f.task().status, 'held')
+    }
   }
 })
 

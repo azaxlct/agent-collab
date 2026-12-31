@@ -82,7 +82,7 @@ export async function assist(args: string[], port: number) {
   if (verb === 'list' && key === undefined) return summary(await command({ op: 'scan' }))
   if (verb === 'watch' && key === undefined) return watch(origin)
   const receipt = verb?.startsWith('receipt-')
-  const resume = verb === 'resume-pending'
+  const resume = verb === 'resume-pending' || verb === 'resume-receipt'
   const gate = verb === 'gate' || verb === 'receipt-gate'
   const verify = verb === 'verify' || verb === 'receipt-verify'
   if (
@@ -90,7 +90,7 @@ export async function assist(args: string[], port: number) {
     extra.length
   )
     throw new Error(
-      '用法见 docs/OPERATIONS.md。支持 list、watch、hold、approval、resume-pending、resume-unstarted 及投件和签收的 gate、verify、sent'
+      '用法见 docs/OPERATIONS.md。支持 list、watch、hold、approval、resume-pending、resume-receipt、resume-unstarted 及投件和签收的 gate、verify、sent'
     )
   const id = taskId(key),
     version = Number(argument)

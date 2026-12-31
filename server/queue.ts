@@ -198,11 +198,18 @@ export class Queue {
       '请核对任务号和当前版本'
     )
     const t = row.task
-    const resume = data.stage === 'resume-pending'
-    const receipt = data.stage === 'receipt-gate' || data.stage === 'receipt-verify'
+    const recheck = data.stage === 'resume-receipt'
+    const resume = data.stage === 'resume-pending' || recheck
+    const receipt = recheck || data.stage === 'receipt-gate' || data.stage === 'receipt-verify'
     const verify = data.stage === 'verify' || data.stage === 'receipt-verify'
     requireState(resume || receipt || verify || data.stage === 'gate', '请使用受支持的核对步骤')
-    if (resume) {
+    if (recheck) {
+      requireState(
+        t.status === 'held' && t.previous === 'receipt' && t.receiptDelivery === 'verified' &&
+          !!t.resultHash && !row.stagedReceipt && !row.receiptRechecked,
+        '仅可复核一次在点击前中断、未提交且无回执的签收原稿'
+      )
+    } else if (resume) {
       // A reset can also return a task to pending. Do not treat it as a
       // never-attempted handoff when restoring a disconnected session.
       requireState(
@@ -237,8 +244,8 @@ export class Queue {
       [observed.loggedIn === true, '未能确认客户端登录'],
       [observed.idle === true, '客户端正忙或无法核实空闲'],
       [
-        observed.input === (verify ? 'matches' : 'empty'),
-        verify ? '输入全文与取件指令不一致或无法核对' : '已有草稿或输入状态不明'
+        observed.input === (verify || recheck ? 'matches' : 'empty'),
+        verify || recheck ? '输入全文与本次指令不一致或无法核对' : '已有草稿或输入状态不明'
       ],
       [
         !verify ||
@@ -254,7 +261,10 @@ export class Queue {
       requireState(observed.ownerConfirmed === true, '需要本人明确同意继续这张原单')
       requireState(observed.inputHash === t.inputHash, '请核对原单输入摘要')
       if (failed) throw new Conflict(failed[1])
-      return this.#action({ ...data, action: 'resume' })
+      if (!recheck) return this.#action({ ...data, action: 'resume' })
+      requireState(observed.confirmedUnsent === true, '须确认从未点击提交且原会话没有对应消息')
+      requireState(observed.resultHash === t.resultHash, '请核对原单结果摘要')
+      requireState(!this.#writeInProgress(id), '同号文件正在写入或状态不明，禁止继续')
     }
     if (failed) return this.#hold(row, failed[1])
     if (receipt && this.#writeInProgress(id))
@@ -268,8 +278,18 @@ export class Queue {
       return this.#record(row, '已核对后台会话和指令全文，尚未确认是否发送')
     }
     if (receipt) {
+      if (recheck) {
+        // The original draft is still in place. Only re-arm verification,
+        // never issue a second fill or reuse the first click permission.
+        row.receiptRechecked = true
+        t.previous = null
+        t.status = 'receipt'
+        t.reason = ''
+      }
       t.receiptDelivery = 'review'
-      this.#record(row, '已登记请原发起端复核结果，禁止重复提交')
+      this.#record(row, recheck
+        ? '经本人同意，操作者确认未点击且签收原稿一致，仅恢复提交前复核'
+        : '已登记请原发起端复核结果，禁止重复提交')
     } else {
       this.#action({ ...data, action: 'prepare' })
       if (this.#db.get(id)?.task.status !== 'review') return

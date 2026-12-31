@@ -215,6 +215,7 @@ for (const [spec, help] of Object.entries({
   'hold <id> <version> <reason>': '暂停并保留原因',
   'resume-unstarted <id> <version> <reason>': '获准后按未执行证据恢复一次',
   'resume-pending <id> <version> <observation>': '获准后核对原件并恢复未投递单',
+  'resume-receipt <id> <version> <observation>': '获准后复核点击前中断的签收原稿一次，不再填入',
   'gate <id> <version> <observation>': '取件前登记',
   'verify <id> <version> <observation>': '发送取件请求前复查',
   'sent <id> <version>': '确认取件请求已发',
