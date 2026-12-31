@@ -1,0 +1,266 @@
+<script setup lang="ts">
+import { computed, ref, useTemplateRef, watchEffect } from 'vue'
+import {
+  Inbox,
+  CircleDashed,
+  CirclePause,
+  CircleHelp,
+  Hourglass,
+  FileCheck2,
+  Archive,
+  CalendarClock,
+  FolderOpen,
+  Plus,
+  Search,
+  ChevronDown,
+  ArrowRight,
+  Pause,
+  Play,
+  RefreshCw,
+  CircleAlert,
+  X,
+  Cable
+} from '@lucide/vue'
+import type { Role, Status } from '../shared/model.ts'
+import { useBoard, role, status, when } from './board'
+import Actions from './Actions.vue'
+import Detail from './Detail.vue'
+import Tray from './Tray.vue'
+import logo from './mark.svg?no-inline'
+
+const { board, online, loaded, locked, saving, networkError, connect, issue } = useBoard()
+const modal = useTemplateRef<InstanceType<typeof Actions>>('modal')
+const bins = [
+  { id: 'all', name: '全部任务', icon: Inbox },
+  { id: 'pending', name: status.pending, icon: CircleDashed },
+  { id: 'held', name: status.held, icon: CirclePause },
+  { id: 'review', name: status.review, icon: CircleHelp },
+  { id: 'sent', name: status.sent, icon: Hourglass },
+  { id: 'receipt', name: status.receipt, icon: FileCheck2 },
+  { id: 'archive', name: '已归档', icon: Archive },
+  { id: 'expired', name: status.expired, icon: CalendarClock }
+] as const
+type Filter = (typeof bins)[number]['id']
+function bucket(key: Status) {
+  return ['accepted', 'cancelled', 'rejected'].includes(key) ? 'archive' : key
+}
+const active = ref<Filter>('all')
+const heading = computed(() => bins.find((b) => b.id === active.value)!.name)
+const counts = computed(() => {
+  const summary = new Map<string, number>()
+  for (const t of board.value.tasks) {
+    const bin = bucket(t.status)
+    summary.set(bin, (summary.get(bin) || 0) + 1)
+  }
+  summary.set('all', board.value.tasks.length)
+  return summary
+})
+const query = ref('')
+const from = ref<Role | ''>('')
+const picked = ref('')
+const detailOpen = ref(false)
+const notice = ref('')
+const hasFilter = computed(() => !!query.value.trim() || !!from.value)
+const filtered = computed(() => {
+  const term = query.value.trim().toLowerCase()
+  return board.value.tasks
+    .filter(
+      (t) =>
+        (active.value === 'all' || bucket(t.status) === active.value) &&
+        (!from.value || t.from === from.value) &&
+        (!term ||
+          [t.id, t.title, t.body, t.reason, t.result].some((v) => v?.toLowerCase().includes(term)))
+    )
+    .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
+})
+// Keep even the initially selected task stable when a file event changes list order.
+watchEffect(() => {
+  if (!filtered.value.some((t) => t.id === picked.value)) {
+    picked.value = filtered.value[0]?.id || ''
+    detailOpen.value = false
+  }
+})
+const selected = computed(() => filtered.value.find((t) => t.id === picked.value))
+const blocked = computed(() =>
+  board.value.problems.some(
+    ({ file }) =>
+      file === '工作区' ||
+      (selected.value && file.toLowerCase().startsWith(selected.value.id.toLowerCase() + '.'))
+  )
+)
+
+function category(key: Filter) {
+  active.value = key
+  picked.value = ''
+  detailOpen.value = false
+  query.value = from.value = ''
+}
+function changed(id: string) {
+  if (!filtered.value.some((t) => t.id === id)) category('all')
+  picked.value = id
+  detailOpen.value = true
+}
+async function scan() {
+  notice.value = ''
+  try {
+    await issue({ op: 'scan' })
+    notice.value = board.value.problems.length ? '核对完成，请检查文件异常。' : '已重新核对共享文件夹。'
+  } catch (e) {
+    notice.value = (e as Error).message
+  }
+}
+</script>
+
+<template>
+  <aside>
+    <header class="brand">
+      <img :src="logo" alt="" width="34" height="34" />
+      Agent Collab
+    </header>
+    <nav aria-label="任务分类">
+      <button
+        v-for="bin in bins"
+        :key="bin.id"
+        :aria-current="active === bin.id ? 'page' : undefined"
+        :class="{ separate: bin.id === 'archive' }"
+        @click="category(bin.id)"
+      >
+        <component :is="bin.icon" />{{ bin.name }}
+        <span>{{ counts.get(bin.id) || 0 }}</span>
+      </button>
+    </nav>
+    <div class="side-bottom">
+      <button class="flat" :disabled="!loaded" @click="modal?.show('folder')">
+        <FolderOpen />共享文件夹
+      </button>
+      <div class="local" :class="{ offline: !online || networkError || !board.listening }">
+        <i></i
+        >{{
+          !online || networkError ? '等待本机连接' : board.listening ? '本机服务在线' : '文件监听异常'
+        }}
+      </div>
+    </div>
+  </aside>
+  <main :class="{ 'detail-open': detailOpen && selected }">
+    <header class="topbar">
+      <h1>{{ heading }}</h1>
+      <div class="tools">
+        <button :disabled="locked" @click="modal?.show('pause')">
+          <Play v-if="board.paused" /><Pause v-else />{{ board.paused ? '恢复投递' : '暂停投递' }}
+        </button>
+        <button class="primary" :disabled="locked" @click="modal?.show('create')">
+          <Plus />新建任务
+        </button>
+      </div>
+    </header>
+
+    <div v-if="networkError" class="banner warn" role="alert">
+      <Cable /><span>{{ networkError }}</span
+      ><button class="flat" @click="connect">重新连接</button>
+    </div>
+    <div v-else-if="loaded && !board.listening" class="banner warn" role="alert">
+      <CircleAlert />已停止操作。请核对异常详情，修复后重启本机服务。
+    </div>
+    <div v-if="board.paused" class="banner" role="status">
+      <CirclePause /><span>已暂停全部投递，仍可记录任务和接收结果。</span>
+    </div>
+    <div v-if="board.problems.length" class="banner warn">
+      <CircleAlert /><span>{{ board.problems.length }} 项文件异常</span>
+      <button class="flat" @click="modal?.show('problems')">查看详情</button>
+    </div>
+    <div v-if="notice" class="banner" role="status">
+      <span>{{ notice }}</span>
+      <button class="icon" aria-label="关闭提示" @click="notice = ''"><X /></button>
+    </div>
+
+    <div class="filters">
+      <label class="search">
+        <Search />
+        <input
+          v-model="query"
+          type="search"
+          aria-label="搜索任务"
+          placeholder="搜索任务或编号"
+          @input="detailOpen = false"
+        />
+      </label>
+      <label class="direction">
+        <select v-model="from" aria-label="交接方向" @change="detailOpen = false">
+          <option value="">全部方向</option>
+          <option value="dot">Dot → Muse</option>
+          <option value="muse">Muse → Dot</option>
+        </select>
+        <ChevronDown />
+      </label>
+      <button
+        class="scan"
+        :disabled="locked"
+        aria-label="重新核对"
+        title="重新核对共享文件夹"
+        @click="scan"
+      >
+        <RefreshCw /><span>重新核对</span>
+      </button>
+    </div>
+
+    <div v-if="!loaded" class="empty" role="status">
+      <p>{{ networkError ? '本机服务暂不可用' : '正在读取本机任务…' }}</p>
+    </div>
+    <section v-else-if="!selected" class="empty">
+      <Tray />
+      <template v-if="hasFilter">
+        <h2>没有匹配的任务</h2>
+        <button @click="category(active)">清除筛选</button>
+      </template>
+      <template v-else-if="active !== 'all'">
+        <h2>暂无{{ heading }}任务</h2>
+        <button @click="category('all')">查看全部任务</button>
+      </template>
+      <template v-else>
+        <h2>还没有协作任务</h2>
+        <p>新建一条任务，或等待 Dot 和 Muse<br />通过共享文件夹交接。</p>
+        <button class="primary" :disabled="locked" @click="modal?.show('create')">
+          <Plus />创建首个任务
+        </button>
+      </template>
+    </section>
+    <div v-else class="workspace">
+      <div class="list" role="group" aria-label="任务列表">
+        <button
+          v-for="task in filtered"
+          :key="task.id"
+          :aria-pressed="selected.id === task.id"
+          @click="changed(task.id)"
+        >
+          <span class="row-head">
+            <span class="route"
+              ><i :class="task.from"></i>{{ role[task.from] }} <ArrowRight /> {{ role[task.to] }}</span
+            >
+            <time>{{ when(task.updatedAt, true) }}</time>
+          </span>
+          <strong>{{ task.title }}</strong>
+          <span class="excerpt">{{ task.reason || task.result || task.body }}</span>
+          <span class="badge" :class="task.status">{{ status[task.status] }}</span>
+        </button>
+      </div>
+      <Detail
+        :key="selected.id"
+        :task="selected"
+        :paused="board.paused || !board.listening"
+        :locked="locked"
+        :blocked="blocked"
+        @back="detailOpen = false"
+        @act="modal?.show($event, selected)"
+      />
+    </div>
+  </main>
+  <Actions
+    ref="modal"
+    :board="board"
+    :locked="locked"
+    :saving="saving"
+    :submit="issue"
+    @changed="changed"
+    @reconnect="connect"
+  />
+</template>

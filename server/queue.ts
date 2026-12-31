@@ -1,0 +1,548 @@
+import { join, resolve, sep } from 'node:path'
+import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import type { Board, Status, Task } from '../shared/model.ts'
+import { Exchange } from './files.ts'
+import { Journal, type Entry } from './journal.ts'
+import {
+  Invalid,
+  Conflict,
+  assignment,
+  content,
+  decisionReasonLimit,
+  hash,
+  inputText,
+  object,
+  parse,
+  request,
+  requireState,
+  taskId
+} from './protocol.ts'
+
+const day = 86_400_000
+const active = new Set<Status>(['pending', 'review', 'sent', 'held'])
+const reason = (e: unknown) => (e instanceof Error ? e.message : '无法核对，请重试')
+const json = (obj: unknown) => JSON.stringify(obj, null, 2) + '\n'
+const phase = (t: Task) => t.previous ?? t.status
+
+export class Queue {
+  readonly exchange: Exchange
+  readonly #db: Journal
+  readonly #now: () => number
+  #issues = new Map<string, string>()
+  // Kept only in memory. A restart, another change, or a second attempt
+  // invalidates the opportunity to submit. The durable task stays in review.
+  #armed?: { id: string; version: number; revision: number; at: number }
+  constructor(root: string, now = Date.now, exchange = resolve(root, 'exchange')) {
+    this.#now = now
+    this.exchange = new Exchange(exchange)
+    const storage = resolve(root, 'private')
+    mkdirSync(storage, { recursive: true, mode: 0o700 })
+    const sharedPath = join(realpathSync(exchange), sep)
+    const privatePath = join(realpathSync(storage), sep)
+    requireState(
+      !sharedPath.startsWith(privatePath) && !privatePath.startsWith(sharedPath),
+      '共享目录与私有目录不得重叠'
+    )
+    if (
+      !existsSync(resolve(root, 'private', 'tasks.sqlite')) &&
+      this.exchange.list().some((f) => f.endsWith('.input.json'))
+    ) {
+      throw new Error('共享目录已有输入快照，但任务库缺失。请先恢复完整工作区，不能重新导入。')
+    }
+    this.#db = new Journal(resolve(root, 'private'), now)
+  }
+  close() {
+    this.#db.close()
+  }
+  #record(row: Entry, message: string) {
+    const t = row.task
+    t.updatedAt = this.#now()
+    t.version++
+    t.history.push({ at: t.updatedAt, message })
+    this.#db.save(row)
+  }
+  #add(id: string, data: Record<string, unknown>, source: string) {
+    const base = request(id, data),
+      prior = this.#db.get(id)
+    if (prior) {
+      requireState(
+        prior.task.inputHash === base.inputHash,
+        '编号已存在，内容或方向不同。请保留原件，改用新编号'
+      )
+      return
+    }
+    const now = this.#now()
+    const path = join(this.exchange.folder, id)
+    requireState(!existsSync(path + '.input.json'), '已有输入原件但缺少对应任务，请先核对工作区备份')
+    const task: Task = {
+      ...base,
+      status: 'pending',
+      previous: null,
+      reason: '',
+      createdAt: now,
+      updatedAt: now,
+      version: 0,
+      expiresAt: now + day,
+      inputFile: path + '.input.json',
+      resultFile: path + '.result.json',
+      result: null,
+      resultHash: null,
+      prompt: '',
+      history: []
+    }
+    this.#record(
+      { task, inputPublished: false, resultPublished: false, receiptPublished: false },
+      source
+    )
+  }
+  #finish(row: Entry, raw: unknown, file: boolean) {
+    const t = row.task
+    const result = content(raw, '处理结果')
+    requireState(['pending', 'sent', 'review'].includes(phase(t)), '当前任务不接收新结果，请核对原件')
+    t.result = result
+    t.resultHash = hash({ id: t.id, inputHash: t.inputHash, result })
+    // An incoming result does not release a hold and cannot trigger a new send.
+    if (t.status === 'held') t.previous = 'receipt'
+    else {
+      t.status = 'receipt'
+      t.reason = ''
+    }
+    row.resultPublished = file
+    this.#record(row, file ? '已从共享目录收取结果，等待签收' : '已人工登记结果，等待签收')
+  }
+  #decision(row: Entry, verdict: unknown, note: unknown, file: boolean) {
+    const t = row.task
+    requireState(t.status === 'receipt', '请先恢复任务并核对结果')
+    if (verdict !== 'accept' && verdict !== 'reject')
+      throw new Invalid('签收决定必须为 accept 或 reject')
+    const decision = content(note, '决定理由', decisionReasonLimit)
+    t.status = verdict === 'accept' ? 'accepted' : 'rejected'
+    t.reason = decision
+    row.receiptPublished = file
+    this.#record(
+      row,
+      (file ? '共享目录' : '管理页') + (verdict === 'accept' ? '签收' : '拒收') + ' · ' + decision
+    )
+  }
+  #blocked(id: string) {
+    const prefix = id.toLowerCase() + '.'
+    return (
+      this.#issues.has('工作区') ||
+      Array.from(this.#issues.keys()).some((f) => f.toLowerCase().startsWith(prefix))
+    )
+  }
+  #hold(row: Entry, reason: unknown) {
+    const t = row.task
+    requireState(['pending', 'review', 'sent', 'receipt'].includes(t.status), '此状态不能暂停')
+    t.reason = content(reason, '暂停原因', 500)
+    t.previous = t.status
+    t.status = 'held'
+    this.#record(row, '已暂停 · ' + t.reason)
+  }
+  #writeInProgress(id: string) {
+    try {
+      return this.exchange.hasPendingWrite(id)
+    } catch {
+      // A missing permission is not proof that a previous writer is idle.
+      return true
+    }
+  }
+  #stopUnsafeDelivery() {
+    const armed = this.#armed
+    if (!armed) return
+    const row = this.#db.get(armed.id)
+    // Recording an early receipt itself bumps the version. Check for an
+    // incident before dropping the guard if the same step is still pending.
+    if (
+      !row ||
+      (row.task.status !== 'review' &&
+        !(row.task.status === 'receipt' && row.task.receiptDelivery === 'review'))
+    ) {
+      this.#armed = undefined
+      return
+    }
+    // File errors are transient scan results. A later clean scan must not
+    // restore a pending click, even when the offending file has disappeared.
+    const text = this.#blocked(armed.id)
+      ? '登记后发现工作区或本单文件异常，请先核对原件和会话'
+      : this.#writeInProgress(armed.id)
+        ? '登记后发现同号文件正在写入或状态不明，禁止重投'
+        : ''
+    if (text || row.task.version !== armed.version) this.#armed = undefined
+    if (text) this.#hold(row, text)
+  }
+  #assist(data: Record<string, unknown>, listening: boolean) {
+    const id = taskId(data.id),
+      row = this.#db.get(id)
+    requireState(
+      row && row.task.id === id && row.task.version === data.version,
+      '请核对任务号和当前版本'
+    )
+    const t = row.task
+    const resume = data.stage === 'resume-pending'
+    const receipt = data.stage === 'receipt-gate' || data.stage === 'receipt-verify'
+    const verify = data.stage === 'verify' || data.stage === 'receipt-verify'
+    requireState(resume || receipt || verify || data.stage === 'gate', '请使用受支持的核对步骤')
+    if (resume) {
+      // A reset can also return a task to pending. Do not treat it as a
+      // never-attempted handoff when restoring a disconnected session.
+      requireState(
+        t.status === 'held' && t.previous === 'pending' && !row.attempted && !t.result,
+        '仅能恢复从未登记过投递的待处理暂停单，请核对原任务'
+      )
+    } else {
+      requireState(
+        receipt
+          ? t.status === 'receipt' && t.receiptDelivery === (verify ? 'review' : undefined)
+          : t.status === (verify ? 'review' : 'pending'),
+        '当前进度不允许此操作，请勿重复投递'
+      )
+    }
+    const { paused, revision } = this.#db.settings()
+    const armed = this.#armed
+    const observed =
+      data.facts && typeof data.facts === 'object' && !Array.isArray(data.facts)
+        ? object(data.facts)
+        : {}
+    // All facts come from the authorized operator. Missing or ambiguous
+    // observations never count as permission to type or click.
+    const failures: [unknown, string][] = [
+      [listening && !paused && !this.#blocked(id), '工作区暂停或文件异常'],
+      [
+        observed.target === (receipt ? t.from : t.to) && observed.dedicated === true,
+        '无法确认接收方和专用会话'
+      ],
+      [observed.background === true && observed.unchanged === true, '前台或最近使用状态不明确'],
+      [observed.loggedIn === true, '未能确认客户端登录'],
+      [observed.idle === true, '客户端正忙或无法核实空闲'],
+      [
+        observed.input === (verify ? 'matches' : 'empty'),
+        verify ? '输入全文与取件指令不一致或无法核对' : '已有草稿或输入状态不明'
+      ],
+      [
+        !verify ||
+          (armed?.id === id &&
+            armed.revision === revision &&
+            this.#now() >= armed.at &&
+            this.#now() - armed.at < 120000),
+        '核对已失效，请查原会话，禁止重发'
+      ]
+    ]
+    const failed = failures.find(([ok]) => !ok)
+    if (resume) {
+      requireState(observed.ownerConfirmed === true, '需要本人明确同意继续这张原单')
+      requireState(observed.inputHash === t.inputHash, '请核对原单输入摘要')
+      if (failed) throw new Conflict(failed[1])
+      return this.#action({ ...data, action: 'resume' })
+    }
+    if (failed) return this.#hold(row, failed[1])
+    if (receipt && this.#writeInProgress(id))
+      return this.#hold(row, '同号文件正在写入或状态不明，暂停签收请求')
+    if (verify) {
+      this.#armed = undefined
+      if (receipt) {
+        t.receiptDelivery = 'verified'
+        return this.#record(row, '已核对发起端与签收指令，尚未确认是否发送')
+      }
+      return this.#record(row, '已核对后台会话和指令全文，尚未确认是否发送')
+    }
+    if (receipt) {
+      t.receiptDelivery = 'review'
+      this.#record(row, '已登记请原发起端复核结果，禁止重复提交')
+    } else {
+      this.#action({ ...data, action: 'prepare' })
+      if (this.#db.get(id)?.task.status !== 'review') return
+    }
+    this.#armed = {
+      id,
+      version: data.version + 1,
+      revision: this.#db.settings().revision,
+      at: this.#now()
+    }
+  }
+  #action(data: Record<string, unknown>) {
+    const id = taskId(data.id),
+      row = this.#db.get(id)
+    requireState(row && row.task.id === id, '没有找到该任务')
+    const t = row.task,
+      action = data.action
+    requireState(t.version === data.version, '任务已更新，请先核对最新状态')
+    const blocked = this.#blocked(id)
+    if (!['hold', 'cancel'].includes(String(action)))
+      requireState(!blocked, '存在文件或记录异常，请先核对原件并重新扫描')
+    if (['prepare', 'sent', 'receipt-sent', 'resume', 'resume-unstarted'].includes(String(action)))
+      requireState(!this.#db.settings().paused, '工作区已暂停，请先恢复工作区')
+    // A normal in-flight write may follow an actual send. Keep sent and
+    // receipt-sent available for recording what has already happened.
+    if (['resume', 'resume-unstarted', 'reset', 'complete', 'accept', 'reject'].includes(String(action)))
+      requireState(!this.#writeInProgress(id), '同号文件正在写入或状态不明，请先核对原件')
+    switch (action) {
+      case 'hold':
+        return this.#hold(row, data.text)
+      // A delivered but explicitly unstarted operation is distinct from an
+      // unsent message. Keep the original sent record and require fresh gates.
+      case 'resume-unstarted': {
+        requireState(
+          t.status === 'held' && t.previous === 'sent' && !t.result && !t.resumedUnstarted,
+          '仅允许对方已明确未开始、已发送且暂停的原任务继续一次'
+        )
+        const evidence = content(data.text, '已核实未开始及本次授权依据', 500)
+        t.previous = null
+        t.status = 'pending'
+        t.resumedUnstarted = true
+        t.reason = ''
+        return this.#record(row, '原消息已发送，对方确认未执行，按授权同号继续一次 · ' + evidence)
+      }
+      case 'resume': {
+        requireState(t.status === 'held' && t.previous, '此任务没有暂停')
+        t.status = t.previous
+        t.previous = null
+        t.reason = ''
+        return this.#record(row, '已解除暂停，未自动发送')
+      }
+      case 'prepare': {
+        requireState(t.status === 'pending', '已有投递记录，请先核对，禁止重复发送')
+        if (this.#writeInProgress(id))
+          return this.#hold(row, '同号文件正在写入或状态不明，禁止投递')
+        t.status = 'review'
+        t.reason = '已登记投递，尚未确认是否送达。请先核对目标会话和已有结果。'
+        row.attempted = true
+        return this.#record(row, '已登记本次投递意图，程序不会代发')
+      }
+      case 'receipt-sent': {
+        requireState(
+          t.status === 'receipt' && t.receiptDelivery === 'verified',
+          '请先核对原会话和签收状态'
+        )
+        t.receiptDelivery = 'sent'
+        return this.#record(row, '已向原发起方提交复核请求，等待签收文件')
+      }
+      case 'sent': {
+        requireState(t.status === 'review', '请先登记投递')
+        t.status = 'sent'
+        t.reason = ''
+        return this.#record(row, '操作者确认已发送，等待结果')
+      }
+      case 'reset': {
+        requireState(['review', 'sent'].includes(t.status), '当前状态不能重新排队')
+        const note = content(data.text, '未发送的核实依据', 500)
+        t.status = 'pending'
+        t.reason = ''
+        return this.#record(row, '操作者确认未发，退回待办 · ' + note)
+      }
+      case 'complete':
+        requireState(t.status === 'sent' || t.status === 'review', '请先核对投递记录')
+        return this.#finish(row, data.text, false)
+      case 'accept':
+      case 'reject':
+        return this.#decision(row, action, data.text, false)
+      case 'cancel':
+        requireState(phase(t) === 'pending', '只能撤回尚未投递的任务')
+        t.status = 'cancelled'
+        t.previous = null
+        t.reason = '操作者撤回'
+        return this.#record(row, t.reason)
+      default:
+        throw new Invalid('未识别的任务操作')
+    }
+  }
+
+  // Database entries remain authoritative across restarts. Published input
+  // cannot be silently regenerated after deletion or replaced by edited text.
+  #sync(row: Entry, names: Set<string>) {
+    const t = row.task,
+      id = t.id
+    const input = id + '.input.json',
+      result = id + '.result.json',
+      receipt = id + '.receipt.json'
+    if (!t.result && active.has(t.status) && this.#now() >= t.expiresAt) {
+      const uncertain = ['sent', 'review'].includes(phase(t))
+      t.status = 'expired'
+      t.previous = null
+      t.reason = uncertain
+        ? '已逾期，可能已经发送。请核对原件，不要重发。'
+        : '已过期，请保留原编号并核对。'
+      this.#record(row, t.reason)
+    }
+    let field = input
+    try {
+      const retired = t.status === 'expired' || t.status === 'cancelled'
+      if (retired && row.relayId && !row.retired) {
+        this.#db.relay.cancel(row.relayId, t.from)
+        row.retired = true
+        this.#db.save(row, false)
+      }
+      if (!row.inputPublished) {
+        this.exchange.publish(input, inputText(t))
+        row.inputPublished = true
+        this.#db.save(row, false)
+      }
+      requireState(this.exchange.read(input) === inputText(t), '输入快照被改动，请按保存的原件恢复')
+      if (this.#blocked(id)) return
+      if (!row.relayId && !retired) {
+        row.relayId = this.#db.relay.ensure(id, t.from, t.inputHash)
+        this.#db.save(row, false)
+      }
+      if (!retired && row.relayId && row.attempted && !row.acknowledged) {
+        this.#db.relay.acknowledge(row.relayId, t.to)
+        row.acknowledged = true
+        this.#db.save(row, false)
+      }
+      field = result
+      if (t.result !== null && !row.resultPublished) {
+        this.exchange.publish(result, json({ inputHash: t.inputHash, result: t.result }))
+        row.resultPublished = true
+        this.#db.save(row, false)
+      }
+      if (row.resultPublished || names.has(result)) {
+        const data = parse(this.exchange.read(result), ['inputHash', 'result'])
+        requireState(data.inputHash === t.inputHash, '输入版本不符，结果未合并')
+        if (t.result === null) this.#finish(row, data.result, true)
+        else requireState(data.result === t.result, '结果与已保存版本不一致，原件保持不变')
+      }
+      if (row.relayId && t.resultHash && !row.replied) {
+        this.#db.relay.reply(row.relayId, t.to, t.resultHash)
+        row.replied = true
+        this.#db.save(row, false)
+      }
+      field = receipt
+      // A decision seen before the result cannot attest to a read-back.
+      // Remember it across restarts until the file is explicitly withdrawn.
+      if (row.earlyReceipt && !names.has(receipt)) {
+        delete row.earlyReceipt
+        this.#record(row, '提前到达的签收文件已移出，等待重新核对')
+      }
+      if (names.has(receipt) && (!t.resultHash || row.earlyReceipt)) {
+        throw new Conflict('提前到达的签收无效，请移出原件，重新核对后再签收')
+      }
+      const final = t.status === 'accepted' || t.status === 'rejected'
+      const decision = t.status === 'accepted' ? 'accept' : 'reject'
+      if (final && !row.receiptPublished) {
+        this.exchange.publish(receipt, json({ resultHash: t.resultHash, decision, reason: t.reason }))
+        row.receiptPublished = true
+        this.#db.save(row, false)
+      }
+      if (row.receiptPublished || row.stagedReceipt || names.has(receipt)) {
+        const data = parse(this.exchange.read(receipt), ['resultHash', 'decision', 'reason'])
+        requireState(t.resultHash && data.resultHash === t.resultHash, '结果版本不符，签收决定未合并')
+        if (row.stagedReceipt) {
+          requireState(
+            row.stagedReceipt.decision === data.decision && row.stagedReceipt.reason === data.reason,
+            '暂停期间的签收原件已改变，请先恢复原件'
+          )
+        }
+        if (t.status === 'held' && t.previous === 'receipt') {
+          // A decision delivered during a hold must not release it or make resume impossible.
+          if (data.decision !== 'accept' && data.decision !== 'reject') throw new Invalid('签收决定无效')
+          if (!row.stagedReceipt) {
+            row.stagedReceipt = {
+              decision: data.decision,
+              reason: content(data.reason, '决定理由', decisionReasonLimit)
+            }
+            this.#record(
+              row,
+              '已暂存' +
+                (data.decision === 'accept' ? '签收' : '拒收') +
+                '决定，继续后生效 · ' +
+                row.stagedReceipt.reason
+            )
+          }
+          return
+        }
+        if (!final) this.#decision(row, data.decision, data.reason, true)
+        else
+          requireState(
+            data.decision === decision && data.reason === t.reason,
+            '签收记录冲突，请核对原件'
+          )
+      }
+    } catch (e) {
+      this.#issues.set(field, reason(e))
+    } finally {
+      // An invalid input/result can also prevent reaching the receipt branch.
+      // Never let repairing that different file approve an earlier decision.
+      if (!t.resultHash && names.has(receipt) && !row.earlyReceipt) {
+        row.earlyReceipt = true
+        this.#record(row, '签收先于有效结果到达，已阻止自动合并')
+      }
+    }
+  }
+
+  scan() {
+    this.#issues.clear()
+    let files: Set<string>
+    try {
+      files = new Set(this.exchange.list())
+    } catch (e) {
+      this.#issues.set('工作区', reason(e))
+      this.#stopUnsafeDelivery()
+      return
+    }
+    for (const file of files) {
+      if (!file.endsWith('.task.json')) continue
+      try {
+        const id = taskId(file.slice(0, -'.task.json'.length))
+        const data = parse(this.exchange.read(file), ['from', 'title', 'body'])
+        this.#add(id, data, '从共享目录收到任务')
+      } catch (e) {
+        this.#issues.set(file, reason(e))
+      }
+    }
+    const rows = this.#db.load()
+    const known = new Set(rows.map((r) => r.task.id))
+    for (const file of files) {
+      if (!this.#issues.has(file) && !known.has(file.split('.')[0]))
+        this.#issues.set(file, '未找到对应任务，请核实文件名和原编号')
+    }
+    for (const row of rows) this.#sync(row, files)
+    this.#stopUnsafeDelivery()
+  }
+
+  board(listening: boolean): Board {
+    const { paused, revision } = this.#db.settings()
+    const problems = Array.from(this.#issues, ([file, reason]) => ({ file, reason }))
+    const tasks = this.#db
+      .load()
+      .map(({ task, stagedReceipt }) => {
+        // A restored workspace must never point an operator at the old copy.
+        const prefix = join(this.exchange.folder, taskId(task.id))
+        task.inputFile = prefix + '.input.json'
+        task.resultFile = prefix + '.result.json'
+        if (task.status === 'held' && stagedReceipt) task.heldDecision = stagedReceipt
+        if (
+          task.status === 'review' && !paused && listening &&
+          !this.#blocked(task.id) && !this.#writeInProgress(task.id)
+        )
+          task.prompt = assignment(task)
+        return task
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+    return { tasks, problems, paused: !!paused, revision, folder: this.exchange.folder, listening }
+  }
+  command(value: unknown, listening: boolean) {
+    const data = object(value)
+    this.scan()
+    if (data.op === 'scan') return
+    if (data.op === 'pause') {
+      const flags = this.#db.settings()
+      requireState(data.revision === flags.revision, '工作区已更新，请核对后重试')
+      if (typeof data.paused !== 'boolean') throw new Invalid('暂停设置错误')
+      this.#db.setPause(data.paused)
+    } else if (data.op === 'create') {
+      this.#add(taskId(data.id), data, '所有者在管理页代建任务')
+    } else if (data.op === 'assist') {
+      this.#assist(data, listening)
+    } else if (data.op === 'action') {
+      if (
+        data.action === 'resume-unstarted' ||
+        data.action === 'prepare' ||
+        data.action === 'resume' ||
+        data.action === 'sent' ||
+        data.action === 'receipt-sent'
+      )
+        requireState(listening, '文件监听中断，请先恢复监听')
+      this.#action(data)
+    } else throw new Invalid('未识别的操作')
+    this.scan()
+  }
+}

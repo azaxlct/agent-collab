@@ -1,0 +1,29 @@
+{
+  "name": "agent-collab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.19.0 <25"
+  },
+  "scripts": {
+    "start": "node server/main.ts",
+    "build": "vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "check": "npm run typecheck && npm test && npm run build"
+  },
+  "dependencies": {
+    "@lucide/vue": "^1.98.0",
+    "agent-knock": "file:vendor/agent-knock",
+    "chokidar": "6.0.1",
+    "vue": "^3.5.29"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "@vitejs/plugin-vue": "^6.0.5",
+    "typescript": "^5.9.3",
+    "vite": "^8.0.0",
+    "vue-tsc": "^3.2.0"
+  }
+}

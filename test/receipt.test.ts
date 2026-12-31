@@ -1,0 +1,282 @@
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+import { promisify } from 'node:util'
+import { serve } from '../server/http.ts'
+import { Queue } from '../server/queue.ts'
+
+const draft = { op: 'create', id: 'Review', from: 'dot', title: '核对逆序', body: '逆序写出 a73q' }
+const answer = 'q37a'
+const idle = {
+  target: draft.from,
+  dedicated: true,
+  loggedIn: true,
+  idle: true,
+  background: true,
+  unchanged: true,
+  input: 'empty'
+}
+const matches = { ...idle, input: 'matches' }
+
+function setup(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'collab-receipt-'))
+  let now = Date.now()
+  let q = new Queue(root, () => now)
+  t.after(() => {
+    q.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  q.command(draft, true)
+  const board = () => q.board(true)
+  const task = () => board().tasks[0]
+  const { id, inputHash, resultFile } = task()
+  const receiptFile = join(root, 'exchange', id + '.receipt.json')
+  // Compute the expected digest from the example, independently of Queue's stored result.
+  const raw = JSON.stringify({ id, inputHash, result: answer })
+  const resultHash = createHash('sha256').update(raw).digest('hex')
+  const issue = (data: object) => {
+    q.command({ id, version: task().version, ...data }, true)
+    return task()
+  }
+  const reopen = (whileStopped?: () => void) => {
+    q.close()
+    whileStopped?.()
+    q = new Queue(root, () => now)
+    q.scan()
+  }
+  return {
+    task,
+    board,
+    reopen,
+    advance(ms: number) {
+      now += ms
+    },
+    scan() {
+      q.scan()
+    },
+    action: (action: string, text?: string) => issue({ op: 'action', action, text }),
+    pause: (paused: boolean) => issue({ op: 'pause', revision: board().revision, paused }),
+    gate: (facts: object = idle) => issue({ op: 'assist', stage: 'receipt-gate', facts }),
+    verify: (facts: object = matches) => issue({ op: 'assist', stage: 'receipt-verify', facts }),
+    result(valid = true) {
+      writeFileSync(
+        resultFile,
+        JSON.stringify({ result: answer, inputHash: valid ? inputHash : 'wrong' })
+      )
+      q.scan()
+    },
+    receipt(decision = 'accept', offline = false, reason = '人工复核') {
+      const save = () =>
+        writeFileSync(receiptFile, JSON.stringify({ resultHash, decision, reason }))
+      if (offline) return reopen(save)
+      save()
+      q.scan()
+    },
+    withdraw() {
+      renameSync(receiptFile, receiptFile + '.saved')
+      q.scan()
+    }
+  }
+}
+
+test('签收命令只提示原发起方，核对与确认已发送各一次，原件回执决定最终状态', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'collab-receipt-cli-'))
+  const app = await serve(root, 0)
+  const port = new URL(app.url).port
+  async function cli(verb: string, id: string, version: number, facts?: object) {
+    const args = ['server/assist.ts', verb, id, String(version)]
+    if (facts) args.push(JSON.stringify(facts))
+    const { stdout } = await promisify(execFile)(process.execPath, args, {
+      env: { ...process.env, COLLAB_PORT: port }
+    })
+    return JSON.parse(stdout)
+  }
+  try {
+    for (const from of ['dot', 'muse']) {
+      const id = 'Origin-' + from
+      const state = () => app.service.state().tasks.find((t) => t.id === id)!
+      app.service.command({ ...draft, id, from })
+      const { inputHash, resultFile } = state()
+      writeFileSync(resultFile, JSON.stringify({ inputHash, result: answer }))
+      app.service.command({ op: 'scan' })
+      const initial = state()
+      assert.equal(initial.status, 'receipt')
+      assert.ok(initial.resultHash)
+      const wrong = await cli('receipt-gate', id, initial.version, { ...idle, target: initial.to })
+      assert.equal(wrong.next, 'stop')
+      assert.equal(wrong.status, 'held')
+      assert.equal(wrong.prompt, undefined)
+      app.service.command({ op: 'action', action: 'resume', id, version: wrong.version })
+      const gate = await cli('receipt-gate', id, state().version, { ...idle, target: from })
+      assert.equal(gate.next, 'fill-once')
+      assert.equal(state().receiptDelivery, 'review')
+      assert.ok(gate.prompt.includes(from) && gate.prompt.includes(initial.resultHash))
+      assert.ok(gate.prompt.includes('最多 500 个 UTF-16 码元'))
+      assert.ok(gate.prompt.includes(id + '.receipt.part'))
+      for (const ext of ['input', 'result', 'receipt'])
+        assert.ok(gate.prompt.includes(id + '.' + ext + '.json'))
+      assert.ok(!gate.prompt.includes(draft.body) && !gate.prompt.includes(answer))
+      await assert.rejects(cli('receipt-sent', id, gate.version))
+      const verified = await cli('receipt-verify', id, gate.version, { ...matches, target: from })
+      assert.equal(verified.next, 'submit-once')
+      assert.equal(verified.prompt, undefined)
+      assert.equal(state().receiptDelivery, 'verified')
+      await assert.rejects(cli('receipt-verify', id, verified.version, { ...matches, target: from }))
+      const sent = await cli('receipt-sent', id, verified.version)
+      assert.equal(sent.next, 'stop')
+      assert.equal(sent.status, 'receipt')
+      assert.equal(state().receiptDelivery, 'sent')
+      await assert.rejects(cli('receipt-sent', id, sent.version))
+      const decision = from === 'dot' ? 'accept' : 'reject'
+      writeFileSync(
+        join(root, 'exchange', id + '.receipt.json'),
+        JSON.stringify({ resultHash: initial.resultHash, decision, reason: '回读原件后的独立决定' })
+      )
+      app.service.command({ op: 'scan' })
+      assert.equal(state().status, decision === 'accept' ? 'accepted' : 'rejected')
+    }
+    assert.deepEqual(app.service.state().problems, [])
+    assert.equal(app.service.state().tasks.length, 2)
+  } finally {
+    await app.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('签收和暂存按同一上限校验，超长理由不截断或自动签收', (t) => {
+  for (const held of [false, true]) {
+    for (const extra of ['', '字']) {
+      const f = setup(t)
+      f.result()
+      if (held) f.action('hold', '占用')
+      const reason = '核'.repeat(498) + '📝' + extra
+      f.receipt('accept', false, reason)
+      if (extra) {
+        assert.equal(f.task().status, held ? 'held' : 'receipt')
+        assert.equal(f.task().heldDecision, undefined)
+        assert.match(f.board().problems[0].reason, /决定理由.*500/)
+      } else {
+        assert.deepEqual(f.board().problems, [])
+        if (held) assert.equal(f.action('resume').status, 'accepted')
+        assert.equal(f.task().status, 'accepted')
+        assert.equal(f.task().reason, reason)
+      }
+    }
+  }
+})
+
+test('待签收时遇到草稿或全局暂停，暂存决定直到本人继续', (t) => {
+  for (const cause of ['draft', 'pause', 'hold']) {
+    const f = setup(t)
+    f.result()
+    if (cause === 'pause') f.pause(true)
+    if (cause === 'hold') f.action('hold', '原发起方占用')
+    else f.gate(cause === 'draft' ? { ...idle, input: 'draft' } : idle)
+    assert.equal(f.task().status, 'held')
+    assert.equal(f.task().previous, 'receipt')
+    assert.equal(f.task().receiptDelivery, undefined)
+    f.receipt('reject')
+    f.advance(3_600_000)
+    f.reopen()
+    assert.equal(f.task().heldDecision?.decision, 'reject')
+    if (cause === 'pause') {
+      assert.throws(() => f.action('resume'))
+      f.pause(false)
+    }
+    assert.equal(f.task().status, 'held')
+    assert.equal(f.action('resume').status, 'rejected')
+    assert.throws(() => f.gate())
+  }
+})
+
+test('签收提交前遇到错端、切回、文本变化、重启或超时，不允许误发及重复登记', (t) => {
+  for (const cause of ['target', 'background', 'input', 'restart', 'timeout', 'pause']) {
+    const f = setup(t)
+    f.result()
+    f.gate()
+    const facts = { ...matches }
+    if (cause === 'target') facts.target = 'muse'
+    if (cause === 'background') facts.background = false
+    if (cause === 'input') facts.input = 'draft'
+    if (cause === 'restart') f.reopen()
+    if (cause === 'timeout') f.advance(120_000)
+    if (cause === 'pause') {
+      f.pause(true)
+      f.pause(false)
+    }
+    const held = f.verify(facts)
+    assert.equal(held.status, 'held')
+    assert.equal(held.previous, 'receipt')
+    assert.ok(held.reason)
+    f.reopen()
+    assert.deepEqual(f.task(), held)
+    assert.equal(f.action('resume').status, 'receipt')
+    assert.throws(() => f.gate())
+    assert.throws(() => f.action('receipt-sent'))
+  }
+})
+
+test('签收登记、提交前核对、已发三个阶段重开都不重发，离线回执仍可补收', (t) => {
+  for (const stage of ['review', 'verified', 'sent']) {
+    const f = setup(t)
+    assert.throws(() => f.gate())
+    f.result()
+    f.gate()
+    if (stage !== 'review') f.verify()
+    if (stage === 'sent') f.action('receipt-sent')
+    const saved = f.task()
+    assert.equal(saved.receiptDelivery, stage)
+    f.reopen()
+    assert.deepEqual(f.task(), saved)
+    assert.throws(() => f.gate())
+    assert.throws(() => f.action('prepare'))
+    f.receipt('accept', true)
+    const accepted = f.task()
+    assert.equal(accepted.status, 'accepted')
+    assert.throws(() => f.action('receipt-sent'))
+    f.reopen()
+    assert.deepEqual(f.task(), accepted)
+  }
+})
+
+test('已撤回的待处理任务不接受迟到的结果和签收，移出回执后重新核对也不能重投', (t) => {
+  const f = setup(t)
+  const cancelled = f.action('cancel')
+  f.result()
+  f.receipt()
+  f.reopen()
+  assert.equal(f.task().status, 'cancelled')
+  assert.equal(f.task().id, cancelled.id)
+  assert.ok(f.board().problems.length)
+  f.withdraw()
+  f.scan()
+  assert.equal(f.task().status, 'cancelled')
+  assert.throws(() => f.gate())
+  assert.throws(() => f.action('prepare'))
+})
+
+test('已发现的提前回执不随结果到达自动生效，原件移出后才接受新决定', (t) => {
+  for (const invalidResult of [false, true]) {
+    const f = setup(t)
+    if (invalidResult) f.result(false)
+    f.receipt()
+    assert.ok(f.board().problems.length)
+    f.reopen()
+    f.result()
+    assert.equal(f.task().status, 'receipt')
+    assert.ok(f.board().problems.some((p) => p.file === draft.id + '.receipt.json'))
+    assert.throws(() => f.action('accept', '不能直接覆盖'))
+    f.receipt('reject')
+    f.reopen()
+    assert.equal(f.task().status, 'receipt')
+    f.withdraw()
+    assert.deepEqual(f.board().problems, [])
+    assert.equal(f.gate().receiptDelivery, 'review')
+    f.receipt('reject')
+    assert.equal(f.task().status, 'rejected')
+  }
+})
