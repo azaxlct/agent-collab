@@ -10,6 +10,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { clientChecks, observeClients } from './clients.ts'
 import { inspect, manage, matches, matchesExplicit, snapshot, type Config } from './instance.ts'
+import { barkConfig, checkBark, Reminders } from './reminders.ts'
 import { preflight, type Check } from './preflight.ts'
 
 process.umask(0o077)
@@ -22,6 +23,7 @@ type Report = {
   exchange?: string
   error?: string
   checks?: Check[]
+  bark?: ReturnType<Reminders['state']>
 }
 
 function config(): Config {
@@ -75,7 +77,13 @@ async function run(verb: string, cfg: Config, raw?: string): Promise<Report> {
     return { ok: !state.running || state.listening, ...state }
   }
 
+  const bark = barkConfig(process.env.COLLAB_BARK_REPO, process.env.COLLAB_BLOCKED_AFTER)
   const checks = await preflight(cfg.home, cfg.exchange)
+  if (bark) {
+    if (state.running && (bark.repo !== state.bark?.repo || bark.seconds !== state.bark.seconds))
+      checks.push({ name: 'bark', ok: false, message: '运行中的提醒配置不同，请核对原实例，按需停止再重开' })
+    else checks.push(await checkBark(bark))
+  }
   if (state.running) {
     const ok = matches(cfg, state) && state.listening
     checks.push({ name: 'instance', ok, message: ok ? '工作区已启动' : '原服务配置不符或监听已中断' })
@@ -98,11 +106,12 @@ async function run(verb: string, cfg: Config, raw?: string): Promise<Report> {
   const app = await serve(cfg.home, cfg.port, cfg.exchange)
   try {
     if (!app.service.state().listening) throw new Error('监听未就绪，请核对工作区')
-    const stop = await manage(app, cfg.home)
+    const reminders = bark && new Reminders(cfg.home, bark)
+    const stop = await manage(app, cfg.home, reminders)
     const close = () => void stop().catch(() => { process.exitCode = 1 })
     process.once('SIGINT', close)
     process.once('SIGTERM', close)
-    return { ...report, ...snapshot(app), started: true }
+    return { ...report, ...snapshot(app, reminders), started: true }
   } catch (error) {
     await app.close()
     throw error
@@ -135,6 +144,8 @@ async function output(report: Report, foreground = false, supervised = false) {
   else if (foreground && report.ok && report.url) {
     console.log('Agent Collab 本机工作台  ' + report.url)
     console.log('共享目录  ' + report.exchange)
+    if (report.bark) console.log(report.bark.fault ? '提醒记录异常，请检查 private/reminders.json' :
+      'Bark 审核提醒已启用，阻塞提醒阈值 ' + report.bark.seconds + ' 秒')
     console.log(supervised ? '已核对两端本次观察，投递前仍须复查。' :
       '仅运行本机队列。后台交接前请打开并登录 Dot 和 Muse 专用页，执行 doctor --clients。')
     console.log('程序不操作浏览器。按 Ctrl+C 停止，任务会保留。')
@@ -165,13 +176,32 @@ for (const [verb, help] of Object.entries({
   const command = cli.command(verb).description(help)
   if (verb !== 'stop' && verb !== 'status')
     command.option('--clients', '要求提供 Dot 和 Muse 的最新登录与后台就绪观察')
-  command.action(async ({ clients }) => {
+      .option('--bark <owner/repo>', '通过指定 GitHub 仓库的 bark.yml 发送提醒')
+      .option('--blocked-after <seconds>', '阻塞提醒等待秒数，默认 180')
+  command.action(async ({ clients, bark, blockedAfter }) => {
+    if (bark !== undefined) process.env.COLLAB_BARK_REPO = bark
+    if (blockedAfter !== undefined) process.env.COLLAB_BLOCKED_AFTER = blockedAfter
     const cfg = config()
     const raw = clients ? await observeClients() : undefined
     const report = verb === 'start' ? await background(raw) : await run(verb, cfg, raw)
     await output(report, verb === 'run', clients)
   })
 }
+
+// Optional Codex PermissionRequest hook. No output or decision is returned to
+// Codex, even if the local service is stopped. Never forward the tool input.
+cli.command('codex-hook').description('仅接收 Codex PermissionRequest 事件，不作授权决定')
+  .action(async () => {
+    try {
+      if (process.stdin.isTTY) return
+      let data = ''
+      for await (const part of process.stdin.setEncoding('utf8')) {
+        data += part
+        if (data.length > 1024 * 1024) return
+      }
+      if (JSON.parse(data)?.hook_event_name === 'PermissionRequest') await inspect(config(), 'codex')
+    } catch { /* Leave the normal approval prompt intact. */ }
+  })
 
 // Select the instance by workspace even when the OS chose a port. Explicit
 // configuration mismatches must not send a command to another instance.
@@ -181,6 +211,7 @@ for (const [spec, help] of Object.entries({
   list: '扫描共享区并查询任务摘要',
   watch: '订阅本机队列事件',
   'create <id> <file>': '从 UTF-8 JSON 文件建单，不发消息',
+  'approval <id> <version> <source>': '明确需要本人审核，来源为 codex、dot 或 muse',
   'hold <id> <version> <reason>': '暂停并保留原因',
   'resume-unstarted <id> <version> <reason>': '获准后按未执行证据恢复一次',
   'resume-pending <id> <version> <observation>': '获准后核对原件并恢复未投递单',

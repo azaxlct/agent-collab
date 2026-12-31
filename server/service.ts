@@ -64,6 +64,7 @@ export class Service extends EventEmitter {
           ...this.#snapshot.problems.filter((p) => p.file !== '文件监听')
         ]
       }
+      this.emit('reconciled')
       this.emit('change')
     }
   }
@@ -82,6 +83,9 @@ export class Service extends EventEmitter {
     const board = this.#queue.board(!this.#failure)
     if (this.#failure) board.problems.unshift({ file: '文件监听', reason: this.#failure })
     this.#snapshot = board
+    // A manual scan after sleep can discover an overdue reminder even when
+    // no task version changed. Keep the SSE change stream free of duplicates.
+    this.emit('reconciled')
     clearTimeout(this.#next)
     const deadlines = board.tasks
       .filter((t) => !t.result && ['pending', 'held', 'sent', 'review'].includes(t.status))

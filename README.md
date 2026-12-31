@@ -7,6 +7,7 @@ Agent Collab 是一个在本机运行的文本任务工作台。Dot 和 Muse 可
 | 在 Windows 或 macOS 上安装、自检、启停 | [快速开始](#start) · [浏览器准备](#clients) |
 | 让其他程序调工作台、创建任务或查进度 | [命令与返回值](docs/OPERATIONS.md#control) · [建单和文件协议](docs/OPERATIONS.md#files) |
 | 交接一份文本 | [手动操作](#first) · [委托 Codex](#delegate) · [请发起方签收](docs/OPERATIONS.md#receipt) |
+| 需要本人审核或协作长时间无进展 | [启用 Bark 提醒](docs/OPERATIONS.md#bark) · [接入 Codex 审批事件](docs/OPERATIONS.md#codex-hook) |
 | 处理占用、断线和迟到结果 | [回到原单](docs/OPERATIONS.md#return) · [异常与备份](docs/OPERATIONS.md#faults) |
 | 了解实现和限制 | [需求与开发计划](docs/DEVELOPMENT_PLAN.md) · [八轮实验记录](docs/EXPERIMENTS.md) |
 
@@ -41,6 +42,16 @@ npm run doctor
 
 也可以双击启动或停止默认工作区。Windows 用 [start.cmd](start.cmd) 和 [stop.cmd](stop.cmd)，macOS 用 [启动工作台.command](启动工作台.command) 和 [停止工作台.command](停止工作台.command)。快捷方式启动前台本机队列，窗口需保留。要检查双端，请用带 `--clients` 的命令。更新依赖后重装，更新页面后重新构建。
 
+### 需要我介入时提醒我
+
+在自己的 GitHub 仓库配置 `BARK_URL_AND_KEY`，安装并登录 GitHub CLI 后，用下面的命令**代替普通后台启动**。把 `OWNER/REPO` 换成承载 [Bark 工作流](.github/workflows/bark.yml) 的仓库。需要同时核对网页时再加 `--clients`。
+
+```sh
+npm run start:background -- --bark OWNER/REPO --blocked-after 180
+```
+
+明确需要本人审核时立即请求通知。无法区分卡顿和等待时，按可配置的无进展时长提醒，默认 180 秒。已暂停的任务继续保留，不自动同意、续投或重发。普通待办不催办。默认关闭外部通知，启用条件、计时起点和检测范围见[操作手册](docs/OPERATIONS.md#bark)。
+
 <a id="clients"></a>
 
 ## 需要提前打开浏览器吗
@@ -74,7 +85,7 @@ npm run doctor
 
 在能操作本机专用页的 Codex 会话中发送下列文字，替换方括号内容。只交给一个操作者。专用页未准备好时先保留任务，准备页面可能切换前台。
 
-> 按 agent-collab/docs/OPERATIONS.md 的后台投递流程，在 [工作台地址] 核对 [共享目录] 的 [任务编号]。允许你仅对这一单操作我的 Dot 和 Muse 专用后台会话，向接收方提交一次取件请求，收到结果后请原发起方独立验算并签收或拒收。只允许读写该单约定的文件。不切前台，不使用系统键鼠或剪贴板。遇到草稿、占用、权限不足或状态不明时停止，保留原单和原因等我回来。报告原编号、实际决定和未验项。
+> 按 agent-collab/docs/OPERATIONS.md 的后台投递流程，在 [工作台地址] 核对 [共享目录] 的 [任务编号]。允许你仅对这一单操作我的 Dot 和 Muse 专用后台会话，向接收方提交一次取件请求，收到结果后请原发起方独立验算并签收或拒收。只允许读写该单约定的文件。不切前台，不使用系统键鼠或剪贴板。看到必须由我处理的审批时，按手册用 `assist approval` 记录来源。遇到草稿、占用、权限不足或状态不明时停止，保留原单和原因等我回来。报告原编号、实际决定和未验项。
 
 回来后可以先说“只核对 [任务编号] 的原件、进度和暂停原因，不发送”。确认要继续后，再说“允许继续 [任务编号] 原单，重新核对两端，沿用上次范围。已发送的步骤不重做，再遇异常就停下”。[不同暂停状态的处理](docs/OPERATIONS.md#return)各不相同。
 

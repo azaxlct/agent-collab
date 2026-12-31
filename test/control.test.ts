@@ -11,6 +11,10 @@ import test, { type TestContext } from 'node:test'
 import { clientChecks } from '../server/clients.ts'
 import { serve } from '../server/http.ts'
 
+// Never inherit a real notification destination in isolated CLI tests.
+delete process.env.COLLAB_BARK_REPO
+delete process.env.COLLAB_BLOCKED_AFTER
+
 const ready = { open: true, loggedIn: true, dedicated: true, background: true, idle: true, empty: true }
 const observations = (checkedAt = Date.now()) => JSON.stringify({ checkedAt, dot: ready, muse: ready })
 
@@ -233,4 +237,55 @@ test('系统快捷方式能从其他目录启停同一工作区', async (t) => {
   } finally {
     if (app.nodeChildProcess.exitCode === null) await cli('stop')
   }
+})
+
+test('命令行启用通知后从独立进程转交审批和 Codex 事件，测试中只用隔离的 gh 替身', async (t) => {
+  const { env, root, cli, bin } = fixture(t)
+  const log = join(root, 'dispatch.txt')
+  const windows = process.platform === 'win32'
+  // A private PATH prevents any call to the real GitHub CLI.
+  const fake = windows
+    ? '@echo off\r\nif "%1"=="api" (echo active) else (echo %*>>"%FAKE_LOG%")\r\n'
+    : '#!/bin/sh\nif [ "$1" = api ]; then echo active; else echo "$*" >> "$FAKE_LOG"; fi\n'
+  writeFileSync(join(root, windows ? 'gh.cmd' : 'gh'), fake, { mode: 0o700 })
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') ?? 'PATH'
+  const sandbox = { [pathKey]: root, FAKE_LOG: log }
+  const args = ['start','--bark','example/unused','--blocked-after','30']
+  const started = await cli(args, 0, sandbox)
+  assert.equal(started.bark.seconds, 30)
+  assert.equal(existsSync(log), false)
+  assert.equal((await cli(['start','--bark','example/other'], 1, sandbox)).ok, false)
+  const request = join(root, 'source.json')
+  writeFileSync(request, JSON.stringify({ from: 'dot', title: '资料', body: 'private-body' }))
+  await cli(['assist','create','secret-id', request])
+  const hold = await cli(['assist','approval','secret-id','1','muse'])
+  assert.equal(hold.status, 'held')
+  assert.equal(hold.next, 'stop')
+  async function hook(event: string) {
+    const { stdout, stderr } = await execaNode(bin, ['codex-hook'], {
+      env, input: JSON.stringify({ hook_event_name: event, tool_input: { command: 'private-tool' } })
+    })
+    assert.equal(stdout + stderr, '')
+  }
+  async function waitForDispatch(source: string) {
+    const until = Date.now() + 6000
+    do {
+      const { bark } = await cli('status')
+      if (bark.latest?.state === 'dispatched' && bark.latest.source === source) return
+    } while (Date.now() < until)
+    assert.fail('未收到预期的模拟通知')
+  }
+  await waitForDispatch('muse')
+  await hook('PostToolUse')
+  await hook('PermissionRequest')
+  await hook('PermissionRequest')
+  await waitForDispatch('codex')
+  await cli('stop')
+  await cli(args, 0, sandbox)
+  const items = (await cli(['assist', 'list'])).tasks
+  assert.equal(items[0].approval, 'muse')
+  assert.equal(items[0].status, 'held')
+  assert.deepEqual(readFileSync(log, 'utf8').trim().split(/\r?\n/).map((v) => v.trim()), ['muse','codex'].map(
+    (name) => 'workflow run bark.yml -R github.com/example/unused -f kind=review -f source=' + name
+  ))
 })

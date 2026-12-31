@@ -17,7 +17,8 @@ function summary({ paused, listening, problems, tasks }: Board) {
       const { id, version, from, to, status, receiptDelivery, resumedUnstarted } = task
       return {
         id, version, from, to, status, receiptDelivery, resumedUnstarted,
-        ...(status === 'held' && { previous: task.previous, hasDecision: !!task.heldDecision })
+        ...(status === 'held' && { previous: task.previous, hasDecision: !!task.heldDecision }),
+        ...(task.holdInfo?.approval && { approval: task.holdInfo.approval })
       }
     })
   }
@@ -85,11 +86,11 @@ export async function assist(args: string[], port: number) {
   const gate = verb === 'gate' || verb === 'receipt-gate'
   const verify = verb === 'verify' || verb === 'receipt-verify'
   if (
-    (!gate && !verify && !resume && !['hold', 'sent', 'receipt-sent', 'resume-unstarted'].includes(verb)) ||
+    (!gate && !verify && !resume && !['hold', 'approval', 'sent', 'receipt-sent', 'resume-unstarted'].includes(verb)) ||
     extra.length
   )
     throw new Error(
-      '用法见 docs/OPERATIONS.md。支持 list、watch、hold、resume-pending、resume-unstarted 及投件和签收的 gate、verify、sent'
+      '用法见 docs/OPERATIONS.md。支持 list、watch、hold、approval、resume-pending、resume-unstarted 及投件和签收的 gate、verify、sent'
     )
   const id = taskId(key),
     version = Number(argument)

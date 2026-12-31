@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFil
 import { connect, createServer } from 'node:net'
 import { join, resolve } from 'node:path'
 import { once } from 'node:events'
+import type { Reminders } from './reminders.ts'
 import type { serve } from './http.ts'
 
 type App = Awaited<ReturnType<typeof serve>>
@@ -14,6 +15,7 @@ type Instance = {
   listening: boolean
   paused: boolean
   issues: number
+  bark?: ReturnType<Reminders['state']>
 }
 const socket = 'agent-collab.sock'
 const windows = process.platform === 'win32'
@@ -59,14 +61,15 @@ function enter(home: string) {
   return dir
 }
 
-export function snapshot(app: App): Instance {
+export function snapshot(app: App, reminders?: Reminders): Instance {
   const { listening, paused, problems, folder } = app.service.state()
-  return { running: true, url: app.url, exchange: folder, listening, paused, issues: problems.length }
+  return { running: true, url: app.url, exchange: folder, listening, paused, issues: problems.length,
+    ...(reminders && { bark: reminders.state() }) }
 }
 
 // Only the SQLite writer may replace stale control files. Windows uses an
 // authenticated loopback socket rather than a network-addressable named pipe.
-export async function manage(app: App, home: string) {
+export async function manage(app: App, home: string, reminders?: Reminders) {
   const dir = enter(home)
   if (!dir) throw new Error('无法找到工作区私有目录')
   const auth = windows ? { hello: nonce(), token: nonce() } : undefined
@@ -75,6 +78,7 @@ export async function manage(app: App, home: string) {
   let stopping: Promise<void> | undefined
   function stop() {
     if (!stopping) {
+      reminders?.close()
       server.close()
       // Remove only our own marker before app.close releases the writer lock.
       if (auth && dir) {
@@ -89,7 +93,7 @@ export async function manage(app: App, home: string) {
   const server = createServer((client) => {
     client.on('error', () => client.destroy())
     client.setTimeout(5000, () => client.destroy())
-    const report = () => client.write(JSON.stringify({ protocol, ...snapshot(app) }) + '\n')
+    const report = () => client.write(JSON.stringify({ protocol, ...snapshot(app, reminders) }) + '\n')
     let pending = auth
     if (pending) client.write(pending.hello + '\n')
     else report()
@@ -103,6 +107,11 @@ export async function manage(app: App, home: string) {
         pending = undefined
         request = ''
         report()
+        return
+      }
+      if (request === 'codex\n' && reminders) {
+        reminders.permission()
+        client.end('noted\n')
         return
       }
       if (request !== 'stop\n') return client.destroy()
@@ -130,6 +139,7 @@ export async function manage(app: App, home: string) {
       throw error
     }
   }
+  reminders?.start(app.service)
   return stop
 }
 
@@ -151,7 +161,7 @@ export function matchesExplicit(config: Config, instance: Instance) {
   }, instance)
 }
 
-export async function inspect(config: Config, stop = false): Promise<Instance | { running: false }> {
+export async function inspect(config: Config, request: boolean | 'codex' = false): Promise<Instance | { running: false }> {
   const dir = enter(config.home)
   if (!dir) return missing()
   const auth = windows ? endpoint(dir) : undefined
@@ -190,7 +200,13 @@ export async function inspect(config: Config, stop = false): Promise<Instance | 
         !/^http:\/\/127\.0\.0\.1:\d+$/.test(info.url))
       throw new Error('无法识别工作区服务')
     const { protocol: _, ...instance } = info
-    if (!stop) return instance
+    if (!request) return instance
+    if (request === 'codex') {
+      if (!instance.bark || !matchesExplicit(config, instance)) return instance
+      client.write('codex\n')
+      await read()
+      return instance
+    }
     // Home selects the instance. Explicitly supplied port / exchange must agree.
     if (!matchesExplicit(config, instance)) throw new Error('运行中的端口或共享目录不同，未停止服务')
     client.write('stop\n')

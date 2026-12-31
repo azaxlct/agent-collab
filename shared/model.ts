@@ -1,4 +1,5 @@
 export type Role = 'dot' | 'muse'
+export type ApprovalSource = 'codex' | Role
 export type Status =
   'pending' | 'held' | 'review' | 'sent' | 'receipt' | 'accepted' | 'rejected' | 'cancelled' | 'expired'
 export interface Task {
@@ -9,6 +10,7 @@ export interface Task {
   body: string
   status: Status
   previous: Status | null
+  holdInfo?: { version: number; since: number; approval?: ApprovalSource }
   heldDecision?: { decision: 'accept' | 'reject'; reason: string }
   resumedUnstarted?: boolean
   receiptDelivery?: 'review' | 'verified' | 'sent'

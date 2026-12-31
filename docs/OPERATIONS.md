@@ -1,6 +1,6 @@
 # 本机操作手册
 
-[首次安装](../README.md#start) · [外部调用](#control) · [双端自检](#clients) · [工作区](#workspace) · [查进度](#status) · [恢复原单](#return) · [建单及文件协议](#files) · [后台投递](#assist) · [委托签收](#receipt) · [异常与备份](#faults)
+[首次安装](../README.md#start) · [外部调用](#control) · [双端自检](#clients) · [Bark 提醒](#bark) · [工作区](#workspace) · [查进度](#status) · [恢复原单](#return) · [建单及文件协议](#files) · [后台投递](#assist) · [委托签收](#receipt) · [异常与备份](#faults)
 
 <a id="control"></a>
 
@@ -65,6 +65,79 @@ export async function startCollab(entry, home, observation) {
 
 取回 `report` 后比对 `exchange` 和 `url`。同一调用方再传 `['--home', home, 'status']` 查询，或传 `['--home', home, 'stop']` 停止。外部程序只清理自己启动且负责维护的实例。`started=false` 时保留原服务。取得启动结果后客户端可能随时被占用，投递仍须做[两次现场核对](#assist)。
 
+<a id="bark"></a>
+
+## 需要本人介入时发 Bark 提醒
+
+提醒只负责通知本人。看到通知后回原会话处理权限或审核，再核实工作台的暂停、交付和已发送记录。即使手机收到通知，也不会自动批准、签收、恢复或发下一条消息。
+
+### 启用与停止
+
+1. 在自己控制的 GitHub 仓库默认分支保留 [bark.yml](../.github/workflows/bark.yml) 和 [bark.mjs](../scripts/bark.mjs)，启用 Actions。在仓库的 Settings → Secrets and variables → Actions → Repository secrets 配置 `BARK_URL_AND_KEY`，值为 `https://api.day.app/{key}`，将大括号及其中内容替换为设备密钥。不要把值复制到命令、项目配置或任务里。
+2. 在工作台所在电脑安装 [GitHub CLI](https://cli.github.com/)，用 `gh auth status` 核对当前账号。需要能读取该工作流并触发 [workflow_dispatch](https://cli.github.com/manual/gh_workflow_run)。自检只查工作流是否启用，不能代替发送权限、Secret 正确性和手机送达测试。
+3. 把下方 `OWNER/REPO` 替换为目标仓库。每次启动沿用工作区参数。`doctor` 不会发送提醒。启动会检查原有任务，仍在等待且已超过时限时可以直接提醒。
+
+```sh
+node bin/agent-collab.mjs doctor --bark OWNER/REPO
+node bin/agent-collab.mjs start --bark OWNER/REPO --blocked-after 180
+node bin/agent-collab.mjs status
+```
+
+`run` 同样支持这两个选项。也可以设置环境变量 `COLLAB_BARK_REPO` 和 `COLLAB_BLOCKED_AFTER`，命令行优先。阈值以正整数秒计，默认 180。提醒只对本次服务生效。变更配置时先核对原实例，经允许后 `stop` 并用新配置启动。关掉提醒时移除选项和对应环境变量后重开。服务停止时不再安排通知，已送入 GitHub 的请求可能稍后到达。
+
+### 哪些状态会提醒
+
+| 工作台获得的信号 | 行为 |
+| --- | --- |
+| 指定任务确实需要本人审核 | 登记来源后暂停原单，立即请求提醒。已暂停的任务可补记来源，原原因与交付仍保留 |
+| Codex 提供独立的 `PermissionRequest` 事件 | 配置下方钩子后立即提醒。事件没有可靠的工作台编号，不自行关联、更改任务或处理授权 |
+| 已暂停 `held`，原因不明或有占用 | 从该次暂停起算。迟到结果和暂存决定不会重新计时 |
+| 已登记 `review`、等待结果 `sent`、待签收 `receipt` | 从当前步骤最后一次记录起算。超过阈值按可能阻塞处理。长时间正常处理也可能触发，收到提醒后先核对 |
+| 工作区文件异常或监听中断 | 从连续异常首次被工作台发现起算，恢复后再出现重新计时 |
+| 仅排队 `pending`、已归档或过期 | 不按任务等待时长催办。全局暂停时不催办一般等待，明确审批和工作区异常仍提醒 |
+
+普通的 `review` 是投递登记，`receipt` 可以由原发起方处理。两者都不代表本人必须批准。发现需本人决定的情况时，操作者可在[核对当前版本](#status)后执行下面的命令。以下编号、版本和来源仅作格式示例。
+
+```sh
+node bin/agent-collab.mjs assist approval note-01 3 muse
+```
+
+来源只接受 `codex`、`dot` 或 `muse`。返回 `held` 和 `next=stop` 后，不要继续填写或提交。`assist list` 会显示 `approval`。在投件或签收的 `gate`、`verify` 观察中，若已核实目标专用会话且确实出现审批，可在同一次观察中传 `"needsApproval":true`。无法分辨时用普通 `hold` 记录，按超时处理。不得从正文、暂停理由里的关键词或聊天回复推断授权。
+
+**时间与去重。** 工作台只为最近的截止时间设置一次计时器。服务停机、电脑休眠或网络延迟都会影响到达时间。重启或重新对账时会核对仍在等待的记录，有明确起点且已超时的可直接提醒。已恢复或已完成的旧步骤不再催办。同一次暂停只请求一次，同次检查中相同来源、相同类型的提醒合并。计时和提醒不改变工作台任务版本。
+
+**查看结果。** `status` 中的 `bark` 给出目标仓库、秒数、计时中的数量 `waiting` 和最近一次请求 `latest`。无 `bark` 表示该实例未启用。`fault=true` 表示本地提醒记录异常，检查私有目录读写权限与 `private/reminders.json` 原件。保留原件，未核实前不要删除后重发。`unconfirmed` 表示正在提交或结果不明，`dispatched` 只表示 GitHub CLI 已成功提交。若有 `runId`，可用 `gh run view RUN_ID -R OWNER/REPO` 核对。工作流成功代表 Bark 接口已确认接收，设备显示还取决于手机网络和系统设置。结果不明不自动重试，工作台仍保留任务。
+
+**隐私边界。** 本机只向工作流发送类型和来源两个枚举。通知文案固定，不上传编号、文本、暂停原因、路径、对话或账号。公开仓库的 Actions 运行记录可能公开触发时间和操作者。设备密钥仅在 Actions 的发送步骤使用。启用此功能需要访问 GitHub，Bark 由 GitHub 调用，本机无需开放公网端口。
+
+<a id="codex-hook"></a>
+
+### 可选的 Codex 审批事件
+
+在支持 [Codex Hooks](https://learn.chatgpt.com/docs/hooks) 的专用项目中，可把下列条目合并到该项目的 `.codex/hooks.json`。替换为当前电脑上符合版本要求的 Node 和 CLI 的绝对路径。示例使用默认工作区，独立工作区在 `codex-hook` 前补 `--home` 和对应绝对路径。Windows 的 JSON 路径可用正斜杠。仅在需要的项目启用，避免其他项目触发提醒。
+
+```json
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/absolute/path/agent-collab/bin/agent-collab.mjs\" codex-hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+在 Codex 的 `/hooks` 中检查并信任所选配置。工作台不会安装或代为信任钩子。处理器只识别 `PermissionRequest`，不保存工具参数、不输出批准或拒绝决定。当前实例 30 秒内连续收到的独立钩子事件合并为一次。工作台未运行、未启用提醒或当前客户端不提供该事件时，仍按 Codex 自己的审批流程处理。
+
+该事件涵盖支持的工具权限申请，无法覆盖普通聊天追问、所有桌面弹窗或 Muse 内部审批。Muse 需由已获准的操作者报告明确观察。服务不读取屏幕、不抓聊天记录，也不能在自身完全停止时发出故障通知。
+
 <a id="workspace"></a>
 
 ## 确认正在使用的工作区
@@ -93,7 +166,7 @@ export async function startCollab(entry, home, observation) {
 
 1. **对账。** 重开时先核对工作区、连接、异常及原单。比对输入摘要、同号结果、回执和临时文件。服务、只读观察器和浏览器连接可分别断开，重连不会自动解锁。
 2. **查原会话。** 重新确认两端的账号、专用会话、最后消息、实际输入和最近使用情况。若选中页与最近激活记录不一致、用户使用过专用页、存在草稿或仍在处理，先停下。不得清空输入或把页面切回前台。需要准备标签时，先与本人约定方便的时段。
-3. **按状态决定。** 本人明确同意继续后才解除暂停。先看「待核对」和「已暂停」。离开一小时不会自动触发任何动作。
+3. **按状态决定。** 本人明确同意继续后才解除暂停。先看「待核对」和「已暂停」。离开一小时不会自动恢复或重新投递。启用提醒后可收到阻塞通知。
 
 | 页面与命令行状态 | 核对与操作 |
 | --- | --- |

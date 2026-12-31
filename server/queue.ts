@@ -1,6 +1,6 @@
 import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
-import type { Board, Status, Task } from '../shared/model.ts'
+import type { ApprovalSource, Board, Status, Task } from '../shared/model.ts'
 import { directoryKey, Exchange, requirePortableId } from './files.ts'
 import { Journal, type Entry } from './journal.ts'
 import {
@@ -54,9 +54,13 @@ export class Queue {
   close() {
     this.#db.close()
   }
-  #record(row: Entry, message: string) {
+  #record(row: Entry, message: string, at = this.#now()) {
     const t = row.task
-    t.updatedAt = this.#now()
+    // A late result or staged decision can change a held task's version.
+    // Keep the original hold until it ends, including on legacy records.
+    if (t.status === 'held') t.holdInfo ??= { version: t.version, since: t.updatedAt }
+    else delete t.holdInfo
+    t.updatedAt = at
     t.version++
     t.history.push({ at: t.updatedAt, message })
     this.#db.save(row)
@@ -132,13 +136,27 @@ export class Queue {
       Array.from(this.#issues.keys()).some((f) => f.toLowerCase().startsWith(prefix))
     )
   }
-  #hold(row: Entry, reason: unknown) {
+  #hold(row: Entry, reason: unknown, approval?: ApprovalSource) {
     const t = row.task
     requireState(['pending', 'review', 'sent', 'receipt'].includes(t.status), '此状态不能暂停')
     t.reason = content(reason, '暂停原因', 500)
     t.previous = t.status
     t.status = 'held'
-    this.#record(row, '已暂停 · ' + t.reason)
+    const since = this.#now()
+    t.holdInfo = { version: t.version + 1, since, ...(approval && { approval }) }
+    this.#record(row, '已暂停 · ' + t.reason, since)
+  }
+  #approval(row: Entry, source: unknown) {
+    if (source !== 'codex' && source !== 'dot' && source !== 'muse')
+      throw new Invalid('审核来源只能是 codex、dot 或 muse')
+    const t = row.task
+    const message = { codex: 'Codex', dot: 'Dot', muse: 'Muse' }[source] + ' 需要本人审核'
+    if (t.status !== 'held') return this.#hold(row, message, source)
+    const hold = t.holdInfo ??= { version: t.version, since: t.updatedAt }
+    if (hold.approval === source) return
+    requireState(!hold.approval, '已有其他审核来源，请核对原任务')
+    hold.approval = source
+    this.#record(row, message)
   }
   #writeInProgress(id: string) {
     try {
@@ -205,14 +223,16 @@ export class Queue {
       data.facts && typeof data.facts === 'object' && !Array.isArray(data.facts)
         ? object(data.facts)
         : {}
+    const target = receipt ? t.from : t.to
+    const dedicated = observed.target === target && observed.dedicated === true
+    if (!resume && dedicated && observed.needsApproval === true)
+      return this.#approval(row, target)
     // All facts come from the authorized operator. Missing or ambiguous
     // observations never count as permission to type or click.
     const failures: [unknown, string][] = [
       [listening && !paused && !this.#blocked(id), '工作区暂停或文件异常'],
-      [
-        observed.target === (receipt ? t.from : t.to) && observed.dedicated === true,
-        '无法确认接收方和专用会话'
-      ],
+      [dedicated, '无法确认接收方和专用会话'],
+      [observed.needsApproval === undefined || observed.needsApproval === false, '仍需审核或审核状态不明'],
       [observed.background === true && observed.unchanged === true, '前台或最近使用状态不明确'],
       [observed.loggedIn === true, '未能确认客户端登录'],
       [observed.idle === true, '客户端正忙或无法核实空闲'],
@@ -269,7 +289,7 @@ export class Queue {
       action = data.action
     requireState(t.version === data.version, '任务已更新，请先核对最新状态')
     const blocked = this.#blocked(id)
-    if (!['hold', 'cancel'].includes(String(action)))
+    if (!['hold', 'approval', 'cancel'].includes(String(action)))
       requireState(!blocked, '存在文件或记录异常，请先核对原件并重新扫描')
     if (['prepare', 'sent', 'receipt-sent', 'resume', 'resume-unstarted'].includes(String(action)))
       requireState(!this.#db.settings().paused, '工作区已暂停，请先恢复工作区')
@@ -280,6 +300,8 @@ export class Queue {
     switch (action) {
       case 'hold':
         return this.#hold(row, data.text)
+      case 'approval':
+        return this.#approval(row, data.text)
       // A delivered but explicitly unstarted operation is distinct from an
       // unsent message. Keep the original sent record and require fresh gates.
       case 'resume-unstarted': {
