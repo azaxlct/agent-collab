@@ -12,6 +12,7 @@ export interface TaskContext {
   parentId?: string
   parentResultHash?: string
   kind?: 'review' | 'supplement'
+  parentExpectedHash?: string
 }
 export type Progress = 'receive' | 'claim' | 'begin'
 export interface Material {

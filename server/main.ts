@@ -237,6 +237,8 @@ for (const [spec, help] of Object.entries({
   'show <id>': '只读查询单条任务、处理进度及前后轮关联',
   'history <id>': '只读查询单据与操作时间线',
   find: '按外部编号查找各轮任务，不扫描共享区',
+  'qa-draft <report> <projection>': '只读核对同次 QA 完整报告和投影，返回待审草稿或原单进度',
+  'qa-apply <report> <projection>': '重新核验已审核草稿，仅在本机建单或补件，不投递',
   'export <id>': '向标准输出导出单据和历史草稿',
   'create <id> <file>': '从 UTF-8 JSON 文件建单，不发消息',
   'supply <id> <version> <file>': '按清单补交原单缺少的文件',
@@ -262,6 +264,31 @@ for (const [spec, help] of Object.entries({
   'receipt-sent <id> <version>': '确认签收请求已发'
 })) {
   const command = tasks.command(spec).description(help)
+  if (['qa-draft', 'qa-apply'].includes(command.name())) {
+    command.requiredOption('--root <dir>', '获准的私有材料根目录，两个文件名均相对此目录')
+      .requiredOption('--external-id <id>', '独立核实的 QA 原单号')
+      .requiredOption('--attempt-id <id>', '独立核实的 QA 尝试号')
+      .requiredOption('--projection-sha256 <sha>', '原单留存的投影原字节 SHA-256')
+      .option('--report-sha256 <sha>', '原单独立留存的完整报告 SHA-256，不能从待核文件自证')
+      .requiredOption('--scope <scope>', '原约定范围，例如 observe:ended,live 或 business:mobile')
+      .requiredOption('--from <role>', '提供材料的发起方 dot 或 muse')
+      .requiredOption('--material-version <label>', '中性批次版本，例如 v1 或 pack-1')
+      .option('--plan-sha <sha>', 'observe 已绑定计划时必填，取原计划摘要')
+      .option('--max-rounds <count>', '首轮上限 1 至 20，默认 1')
+      .option('--after <id>', '核对紧邻退补单的原预期，或从已签收单发起新复核')
+      .option('--new-review', '仅退补另需独立推导且已核实复核资格时使用，不引用原预期')
+      .option('--supply-to <id>', '同版补交当前已开放的实际缺件')
+      .option('--report-key <key>', '完整报告的实际材料编号，查已有单时同时指定两件')
+      .option('--projection-key <key>', '投影的实际材料编号，查已有单时同时指定两件')
+    if (command.name() === 'qa-apply')
+      command.requiredOption('--reviewed <hash>', '本人已审核的草稿 reviewHash，沿用原参数')
+    // Commander normally keeps the last duplicate argument. Never quietly
+    // replace an independently supplied task/run, scope or reviewed hash.
+    for (const option of command.options) option.argParser((value, previous) => {
+      if (previous !== undefined) throw new Error('QA 草稿参数不能重复')
+      return value
+    })
+  }
   if (command.name() === 'create') command.option('--root <dir>', '含材料时必填，仅授权此目录中清单点名的文件')
   if (command.name() === 'supply') command.requiredOption('--root <dir>', '仅授权此目录中清单点名的文件')
   if (command.name() === 'find') command

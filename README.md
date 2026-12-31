@@ -9,6 +9,7 @@ Agent Collab 在本机管理 Dot 和 Muse 之间的文本及文件交接。双�
 | 沿用外部编号、核对交接或导出记录 | [关联原单](docs/OPERATIONS.md#linked) · [登记进度](docs/OPERATIONS.md#progress) · [只读查询与导出](docs/OPERATIONS.md#export) |
 | 需要补充材料或反向复核 | [退补和下一轮](docs/OPERATIONS.md#rounds) |
 | 交接多份文件，先独立判断再比对 | [准备清单与补件](docs/OPERATIONS.md#materials) · [独立复核](docs/OPERATIONS.md#independent) |
+| 用 yakusokux-qa 的完整报告和投影拟稿，或查手中版本是否与本轮交付一致 | [QA 交接草稿](docs/OPERATIONS.md#handoff) · [已有单对照](docs/OPERATIONS.md#qa-existing) |
 | 查哪些单在等我、为何中断、恢复到哪一步 | [需要我处理](docs/OPERATIONS.md#inbox) · [按原单追溯](docs/OPERATIONS.md#trace) |
 | 交接一份文本 | [手动操作](#first) · [委托 Codex](#delegate) · [请发起方签收](docs/OPERATIONS.md#receipt) |
 | 需要本人审核或协作长时间无进展 | [本地演练](docs/OPERATIONS.md#bark-dry-run) · [启用 Bark 提醒](docs/OPERATIONS.md#bark) · [接入 Codex 审批事件](docs/OPERATIONS.md#codex-hook) |

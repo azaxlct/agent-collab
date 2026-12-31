@@ -11,13 +11,14 @@ import {
   instructions, preparePack, publicMaterials, publishedNames, reconcileFiles,
   recordMaterial, restoreFile, scheduleFiles, supply
 } from './materials.ts'
+import { bindQaPack, confirmQaSupply, inspectQaSupply, inspectReadPair, inspectReturn } from './qa-supply.ts'
 import {
   Invalid,
   Conflict,
   assignment,
   content,
   decisionReasonLimit,
-  hash,
+  resultDigest,
   inputText,
   object,
   parse,
@@ -82,9 +83,11 @@ export class Queue {
       '上轮或更早的材料异常、正在写入或未核清，请先核对原单')
   }
   #add(id: string, data: Record<string, unknown>, source: string, context?: TaskContext,
-    pack?: ReturnType<typeof preparePack>) {
+    pack?: ReturnType<typeof preparePack> & { qaSupply?: Entry['qaSupply'] }) {
     const prior = this.#db.get(id)
     const base = request(id, data, context, pack ? prior?.task.packageId ?? randomUUID() : undefined)
+    requireState(!context?.parentExpectedHash || !pack?.materials.independent,
+      '引用原预期只能建普通补正单，不能同时要求新的独立推导')
     if (prior) {
       const same = prior.task.inputHash === base.inputHash && prior.packageDigest === pack?.packageDigest
       if (context && prior.task.id === id)
@@ -134,13 +137,14 @@ export class Queue {
     const row: Entry = { task, inputPublished: false, resultPublished: false, receiptPublished: false }
     if (pack) {
       row.packageDigest = pack.packageDigest
+      if (pack.qaSupply) row.qaSupply = pack.qaSupply
       row.sealed = pack.sealed
       task.materials = pack.materials
       scheduleFiles(row, task.materials.files)
     }
     this.#record(row, source, now, {}, pack?.assets)
   }
-  #materials(data: Record<string, unknown>) {
+  #materials(data: Record<string, unknown>, qa: boolean) {
     const id = taskId(data.id), row = this.#db.get(id)
     requireState(row && row.task.id === id && row.task.materials, '请核对材料任务编号')
     const t = row.task
@@ -158,8 +162,14 @@ export class Queue {
     requireState(t.status !== 'held', '材料单已暂停，请核对原单', 'held')
     if (data.op === 'supply') {
       requireState(t.status === 'pending' || t.status === 'sent', '仅可在待处理或等待结果时补交缺件')
+      // With only one role recorded, no other slot has an established
+      // meaning yet. Resolve the pair before accepting generic extras.
+      requireState(qa || !row.qaSupply || (row.qaSupply.reportKey && row.qaSupply.projectionKey),
+        '本单 QA 配对尚未完成，请先用 qa-draft 核对另一件，再补交其他材料')
+      const check = qa && inspectQaSupply(row, data.batch, this.#db, this.exchange)
       const assets = supply(row, data.files, at)
       const keys = [...assets.keys()]
+      if (check) row.qaSupply = confirmQaSupply(check, assets)
       return this.#record(row, '已补交材料 ' + keys.join('、'), at, { action: 'supply', keys }, assets)
     }
     requireState(t.status === 'sent', '仅可在已发送且未暂停时登记材料复核')
@@ -172,7 +182,7 @@ export class Queue {
     requireState(['pending', 'sent', 'review'].includes(phase(t)), '当前任务不接收新结果，请核对原件')
     requireState(canComplete(t), '材料尚未全部验读或独立复核未完成，不能交付')
     t.result = result
-    t.resultHash = hash({ id: t.id, inputHash: t.inputHash, materialHash: t.materials?.materialHash, result })
+    t.resultHash = resultDigest(t, result)
     // An incoming result does not release a hold and cannot trigger a new send.
     if (t.status === 'held') t.previous = 'receipt'
     else {
@@ -666,6 +676,17 @@ export class Queue {
   diagnostics() {
     return this.#db.load().flatMap(({ task, diagnostics }) => diagnostics ? [{ id: task.id, log: diagnostics }] : [])
   }
+  checkQaMaterials(data: Record<string, unknown>) {
+    const id = taskId(data.id), row = this.#db.get(id)
+    const { paused, revision } = this.#db.settings()
+    requireState(!paused && revision === data.revision && row?.task.id === id &&
+      row.task.version === data.version && !this.#blocked(id) && !this.#writeInProgress(id),
+      '原单已变化或有文件异常，请重新核对')
+    if (data.mode === 'existing') return inspectReadPair(row, this.#db, this.exchange)
+    if (data.mode === 'return') return inspectReturn(row, data, this.#db, this.exchange)
+    const { binding, verified } = inspectQaSupply(row, data.batch, this.#db, this.exchange)
+    return { reportKey: binding.reportKey, projectionKey: binding.projectionKey, verified }
+  }
   board(listening: boolean): Board {
     const { paused, revision } = this.#db.settings()
     const problems = Array.from(this.#issues, ([file, reason]) => ({ file, reason }))
@@ -703,6 +724,17 @@ export class Queue {
     // Don't retry a previously interrupted publication just before pausing it.
     const stopping = data.op === 'action' && ['hold', 'approval', 'cancel'].includes(String(data.action))
     this.scan(data.op === 'pause' && data.paused ? true : stopping ? taskId(data.id) : undefined)
+    const qa = data.op === 'qa'
+    const { roles, newReview } = data
+    if (qa) {
+      // A file arrival or another operator can change the ledger between
+      // the read-only proposal and this request. Check after reconciliation
+      // in the same synchronous writer as pack/supply, before saving anything.
+      requireState(this.#db.settings().revision === data.revision,
+        '草稿对应的工作区进度已变化，请重新查单')
+      data = object(data.payload)
+      requireState(data.op === 'pack' || data.op === 'supply', '草稿只能建材料单或补交原单缺件')
+    }
     if (data.op === 'scan') return
     let verified: string | void = undefined
     if (data.op === 'pause') {
@@ -714,11 +746,15 @@ export class Queue {
       requireState(listening, '请先恢复监听')
       const { op, id, materials, ...fields } = data
       const draft = validateDraft(fields)
+      if (qa && draft.context?.kind === 'supplement')
+        requireState(newReview === true, '退补须先核对原预期，确需独立复核时请另行明确选择')
       const key = taskId(id)
-      this.#add(key, draft, '通过本机工作台创建任务', draft.context, preparePack(key, materials, this.#now()))
+      const pack = preparePack(key, materials, this.#now())
+      const qaSupply = qa ? bindQaPack(pack.sealed, roles) : undefined
+      this.#add(key, draft, '通过本机工作台创建任务', draft.context, { ...pack, qaSupply })
     } else if (data.op === 'supply' || data.op === 'material') {
       requireState(listening, '请先恢复监听')
-      this.#materials(data)
+      this.#materials(data, qa)
     } else if (data.op === 'create' || data.op === 'create-linked') {
       // New clients explicitly use create-linked. A pre-upgrade service
       // would accept "create" and silently discard all association fields.

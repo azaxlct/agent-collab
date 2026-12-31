@@ -56,14 +56,14 @@ function canonical(path: string) {
   }
 }
 
-function externalFile(file: string, options: FileOptions) {
+function externalFile(file: string | undefined, options: FileOptions) {
   const { root, workspace } = options
   if (!workspace) throw new Invalid('请从工作台命令行核对本机工作区')
-  const request = canonical(file)
+  const request = file && canonical(file)
   const source = root ? canonical(root) : undefined
   for (const dir of [workspace.exchange, join(workspace.home, 'private')]) {
     const reserved = canonical(dir)
-    if (request.startsWith(reserved)) throw new Invalid('请将请求文件移到共享区和私有目录以外')
+    if (request?.startsWith(reserved)) throw new Invalid('请将请求文件移到共享区和私有目录以外')
     if (source && (reserved.startsWith(source) || source.startsWith(reserved)))
       throw new Invalid('材料目录不能与共享区或私有目录重叠')
   }
@@ -87,7 +87,7 @@ export function readExpectation(file: string, options: FileOptions) {
   return result.data
 }
 
-export function bundle(id: string, file: string, options: FileOptions, version?: number) {
+export function materialRoot(options: FileOptions) {
   const root = options.root
   if (!root || !isAbsolute(root))
     throw new Invalid('请用 --root 指定独立的本机材料目录')
@@ -96,6 +96,12 @@ export function bundle(id: string, file: string, options: FileOptions, version?:
   } catch {
     throw new Invalid('材料目录必须可访问，不能是链接')
   }
+  externalFile(undefined, options)
+  return root
+}
+
+export function bundle(id: string, file: string, options: FileOptions, version?: number) {
+  const root = materialRoot(options)
   const parsed = (version === undefined ? packDraft : manifest).safeParse(readRequest(file, options))
   if (!parsed.success) throw new Invalid('请核对材料清单、阶段、相对路径、摘要和重复编号')
   const data = parsed.data

@@ -110,6 +110,11 @@ export class Service extends EventEmitter {
   state() {
     return this.#snapshot
   }
+  checkQaMaterials(data: Record<string, unknown>) {
+    if (this.#failure || this.#closed) throw new Conflict('请先核对本机工作台')
+    // No scan, queue command, SSE emission or reminder refresh for a preview.
+    return this.#queue.checkQaMaterials(data)
+  }
   trace(): Board {
     // Read the same snapshot used by the UI. Never rescan files, re-arm a
     // delivery or refresh notification timers for a diagnostic query.

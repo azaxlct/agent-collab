@@ -13,6 +13,7 @@ export interface Entry {
   packageDigest?: string
   publishing?: string[]
   diagnostics?: Diagnostics
+  qaSupply?: { pair: string; reportKey?: string; projectionKey?: string }
   inputPublished: boolean
   resultPublished: boolean
   receiptPublished: boolean

@@ -62,17 +62,21 @@ export async function serve(root: string, port = 47831, exchange?: string) {
     )
       return json(res, 403, { error: '仅支持本机同源访问' })
     const packageUpload = path === '/api/materials'
-    if (req.method === 'POST' && (path === '/api/command' || path === '/api/stop' || packageUpload)) {
+    if (req.method === 'POST' && (path === '/api/command' || path === '/api/stop' ||
+        path === '/api/qa-check' || packageUpload)) {
       if (
         origin !== 'http://' + host ||
         req.headers['x-collab'] !== 'local' ||
         req.headers['content-type']?.split(';')[0] !== 'application/json'
       )
         return json(res, 403, { error: '请从本机工作台操作' })
-      const command = await readCommand(req, packageUpload)
-      const op = object(command).op
-      if (packageUpload !== (op === 'pack' || op === 'supply')) throw new Invalid('请核对材料上传入口')
+      const command = object(await readCommand(req, packageUpload))
+      const { op } = command
+      if (packageUpload !== (op === 'pack' || op === 'supply' || op === 'qa')) throw new Invalid('请核对材料上传入口')
+      if ((op === 'qa' || path === '/api/qa-check') && command.instance !== instance)
+        throw new Conflict('工作台实例已变化，请重新生成并核对草稿')
       if (stopping) return json(res, 503, { error: '服务正在停止' })
+      if (path === '/api/qa-check') return json(res, 200, service.checkQaMaterials(command))
       if (path === '/api/stop') {
         // A confirmation left open across restarts must never stop the next
         // workspace that happens to listen on this port.
@@ -90,8 +94,9 @@ export async function serve(root: string, port = 47831, exchange?: string) {
       ping(res)
       return
     }
-    if (req.method === 'GET' && (path === '/api/state' || path === '/api/state?trace=1')) {
+    if (req.method === 'GET' && (path === '/api/state' || path === '/api/state?trace=1' || path === '/api/state?qa=1')) {
       res.setHeader('X-Collab-Instance', instance)
+      if (path === '/api/state?qa=1') return json(res, 200, { ...service.state(), qaProtocol: 3 })
       return json(res, 200, path === '/api/state' ? service.state() : service.trace())
     }
     if (

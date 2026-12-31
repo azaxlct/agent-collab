@@ -2,7 +2,7 @@
 
 [首次安装](../README.md#start) · [外部调用](#control) · [双端自检](#clients) · [Bark 提醒](#bark) · [工作区](#workspace) · [查进度](#status) · [恢复原单](#return) · [建单及文件协议](#files) · [后台投递](#assist) · [委托签收](#receipt) · [异常与备份](#faults)
 
-[需要我处理](#inbox) · [关联原单](#linked) · [多文件交接](#materials) · [独立复核](#independent) · [登记进度](#progress) · [只读查询与导出](#export) · [按原单追溯](#trace) · [退补和下一轮](#rounds)
+[需要我处理](#inbox) · [关联原单](#linked) · [多文件交接](#materials) · [独立复核](#independent) · [登记进度](#progress) · [只读查询与导出](#export) · [按原单追溯](#trace) · [QA 交接草稿](#handoff) · [退补和下一轮](#rounds)
 
 <a id="control"></a>
 
@@ -265,20 +265,118 @@ node bin/agent-collab.mjs assist find --project-id p1 --external-id ref-101 --at
 
 <a id="handoff"></a>
 
-### 从既有报告准备交接草稿
+### 从 QA 完整报告准备交接草稿
 
-相邻的 `yakusokux-qa` 可沿用 `collab/README.md` 和 `v2/README.md` 的交接约定。从 QA 根目录核实同一次尝试后，将示例编号换成实际登记值。自定义工作区按[调用说明](#control)沿用原配置。
+由 Agent Collab 负责转换与交接校验，`yakusokux-qa` 负责独立核验和业务判定。适用 QA v2 的 `observe` 和 `business` 完整 JSON 报告及同次投影。`--handoff` 文本含判定，最多列 16 个待核项，只用于定位。要核对某个 `#/results/…` 指针，回到同次完整报告。不要把摘要当建单文件、无答案输入或全部待核项。
+
+**准备条件。** 使用支持 `assist qa-draft --help` 的 CLI 和同版的本机工作台。工作台需要运行，以便核对已有轮次。无需启动 QA 服务或打开客户端。按[外部调用](#control)指定原工作区，切勿为绕开既有任务另开空工作区。隔离演练另用临时工作区和合成文件。只用获准向接收方开放的脱敏文件，放在仓外独立目录中，避开 `private` 和 `exchange`。两个文件参数是相对 `--root` 的路径，沿用[文件限制](#materials)。
+
+**第一步，只查证和拟稿。** 以下从 QA 仓根调用，先用原单登记值替换示例参数。`PROJECTION_SHA256` 和 `REPORT_SHA256` 分别取原单事先独立留存的投影和完整报告摘要，均为 64 位小写十六进制值。不要用待核文件现算的值自证，也不要从待核报告抄取预期投影摘要。原单号、尝试号和范围同样独立给出。
 
 ```sh
-node ../agent-collab/bin/agent-collab.mjs assist find --project-id yakusokux-qa --external-id sample-1 --attempt-id trial1 --trace
-node ../agent-collab/bin/agent-collab.mjs assist schema pack
+node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection.json --root ../qa-private --external-id sim-1 --attempt-id try-1 --projection-sha256 PROJECTION_SHA256 --report-sha256 REPORT_SHA256 --scope business:mobile --from dot --material-version v1 --max-rounds 2
 ```
 
-- **先复用原单。** 从完整 JSON 报告的 `reference.meta.taskId`、`reference.meta.runId` 取原单号与尝试号，与原单及同次投影核实后分别用作 `externalId`、`attemptId`。已有单先处理 `current` 的提示，不能用尝试号推算轮次或自动新建下一轮。
-- **只取必要字段。** `observe`、`business` 的 `--handoff` 文本含判定，最多列 16 个待核子项。用 `#/results/…` 回到同次完整报告定位，其余项也要查报告。`reference.sha256` 用于核对投影原字节，`reference.meta.sourceSha256` 标明其来源。两者都不能代替实际交付文件的摘要或上轮结果摘要。
-- **先准备，后决定。** 建议由 QA 侧从核实后的结构化字段生成未提交草稿，复用原单已有的方向和轮次约束。只将已脱敏、无结论且获准提供的事实放入 `input`。含判定的摘要和完整报告仅可作为获准的 `actual` 材料，标题、文件键、版本及正文均不得透露答案。每份文件单独计算交付字节的摘要。缺少无答案输入、尝试不匹配或范围不明时停在草稿。
+| 参数 | 核对方式 |
+| --- | --- |
+| `--external-id`、`--attempt-id` | 分别与 `reference.meta` 和投影 `meta` 中的 `taskId`、`runId` 完全相同，项目固定为 `yakusokux-qa`。各限 64 位，不截短、不自动认别名 |
+| `--projection-sha256` | 同时比对投影原始字节与 `reference.sha256`。重新排版、重编码或改变换行都需重新核对。`meta.sourceSha256` 只标记声明的来源，命令不读取原始现场 |
+| `--report-sha256` | 比对完整报告的原始字节，包含编码和换行。相符时返回 `reportCheck=matched`，不符时拒绝出具或应用草稿。用于识别格式仍然有效的判据删除、理由改写或文件替换 |
+| `--scope business:mobile,orders` | 按事先选定的全部业务组填写。与投影各组、报告 `scopes` 及 `notExamined` 的补集一致。不能只选未通过的组。业务报告不绑定访次计划 |
+| `--scope observe:ended,live` | 无计划时核对默认两类访次。已绑定计划时给出全部约定种类，包括 `missingVisits`，并加 `--plan-sha ORIGINAL_PLAN_SHA`，单类计划可写 `observe:ended` 或 `observe:live`。计划摘要取原计划留存值，不是文件字节摘要。命令核对摘要声明，计划原件和复现结果由 QA 核验 |
+| `--from`、`--material-version` | 发起方兼本次文件提供方，取 `dot` 或 `muse`。批次版号用数字，可加 `v` 或 `pack-` 前缀，例如 `v1`、`pack-2`。新单的文件版号沿用此值。可见标识都不能暗示结论 |
+| `--max-rounds` | 首单可设 1 至 20，默认 1。续单继承原上限。尝试号与轮次分开 |
 
-上面两条命令只查证和输出格式。工作台不解析 QA 报告、不自动生成或投递草稿。草稿通过 Schema 检查后仍需核实材料、授权和[独立复核条件](#independent)。签收只确认本轮交付，QA 业务结论仍由原流程判定。
+工作台检查两份元数据、环境与证据类型、QA 和目标提交、目标与实测版本、服务构建、版本缺口，逐行核实样本和每个检查项的来源指针。错挂、版本缺失、范围不明、文件异常或格式不符时退出码非零，没有可用草稿。`REVIEW_REQUIRED` 可以交接，不能据此断定产品失败。只验交接结构与引用，不重算业务规则，也不认证原件、报告作者或审核人。
+
+**旧单没有独立报告摘要时**，可省略 `--report-sha256`。`reportCheck=not-provided` 表示报告完整性未获独立摘要确认，即使生成了 `reviewHash` 也不能据此确认判据齐全。请由 QA 使用原版本、同次投影和原参数离线复算并逐项核对，再决定是否应用。工作台不重采、不重跑业务。投影摘要仍必填。
+
+**第二步，按返回值分流。** `qa-draft` 只读本机快照和指定源文件，补件时还核对已交原件。它向标准输出写 JSON，不主动扫描、不创建草稿文件、不入队、不投递、不签收、不触发提醒。返回 `next=stop` 时等待核对。
+
+- `action=existing` 表示有同次任务。看[本轮对照](#qa-existing)的 `comparison`、`missing`、`guidance`、`avoid`。不生成 `reviewHash`，不要执行 `qa-apply`。
+- `action=create` 表示可供审核的新单。核对方向、`context`、轮次、标题、正文及 `brief`。首阶段只有按约定范围生成的中性问题，用于先写预期和依据。投影本身也可能含答案。审核后执行建单时，完整报告和投影才作为 `report`、`projection` 两件 `actual` 保存到本机私有账本。按[独立复核](#independent)验读输入、锁定预期、另获本人批准才开放。此前看过答案的人不能借此恢复独立性。
+- `action=supply` 只补原单已开放的实际缺件。`verified` 列出已与原件核对的编号，`slots` 仅列本次将写入的缺件。核对原件不会替接收方登记验读。旧单和混用通用补件时见[配对规则](#qa-pair)。
+- `action=check-return` 表示上一单已退补。先[核实原预期和本次缺项](#qa-return)，没有可应用的草稿。
+
+**第三步，仅在本人审核同意后写入。** 仅适用于 `create` 和 `supply`。使用上一步的原参数，把 `qa-draft` 改成 `qa-apply` 并加 `--reviewed REVIEW_HASH`。`REVIEW_HASH` 替换为本人已核对的 `reviewHash`，不要将两步串为自动执行。不要将预览输出整份交给 `assist create`。
+
+```sh
+node ../agent-collab/bin/agent-collab.mjs assist qa-apply report.json projection.json --root ../qa-private --external-id sim-1 --attempt-id try-1 --projection-sha256 PROJECTION_SHA256 --report-sha256 REPORT_SHA256 --scope business:mobile --from dot --material-version v1 --max-rounds 2 --reviewed REVIEW_HASH
+```
+
+应用时重新读取、校验同一批字节，并复查工作区实例、修订号和轮次。文件、参数、任务进度或实例改变时重新拟稿并核对。`reviewHash` 仅用于检测变化，不是身份凭据。写入后核对 `id`、`version`、`status`、`affected`、`issues`。响应不明时先查原单，不重投。后续仍按原流程决定投递、开放与签收。每份交付文件使用实际交付字节的摘要。
+
+<a id="qa-return"></a>
+
+#### 退补时沿用原预期还是重新复核
+
+先查[同次最新轮](#qa-existing)。原单已退补且还有轮次时，保留原方向和尝试号，换材料版号，去掉 `--supply-to` 及补件编号，用 `--after` 指向紧邻退补单。CLI 和服务均应更新，确认 `qa-draft --help` 列出 `--new-review`。以下用合成编号示意。
+
+```sh
+node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection.json --root ../qa-private --external-id sim-1 --attempt-id try-1 --projection-sha256 PROJECTION_SHA256 --report-sha256 REPORT_SHA256 --scope business:mobile --from dot --material-version v2 --after round-01
+```
+
+`action=check-return` 只核对，`id / version / round / materialVersion` 属于原单，`context` 是下一轮关联字段。没有 `reviewHash`、题面或附件，不能用 `qa-apply` 执行。`reportCheck` 仍只核本地候选报告。
+
+| `expectation.status` | 可确认的事实 |
+| --- | --- |
+| `locked` | 原接收角色的预期先锁定、后开放，验读材料及结果摘要可相互核对。即使候选计划变化，这项历史事实也保留。能否引用还要看下方两项对照 |
+| `not-recorded` | 紧邻上一轮没有独立预期记录。即使它引用过更早的预期，也不能隔轮套用 |
+| `unverified` | 旧记录不全或关联不符。回原单检查，禁止猜填摘要。没有可核实的引用时保留未核 |
+
+**核对原约定。** 只对已开放、全部验读且原预期锁定可核的退补单检查原报告和投影。沿用登记的角色。未登记角色的旧单仅在恰有两份实际文件且能按完整结构、原单和投影引用唯一配对时对照。不会把新选文件当成上一轮原件。
+
+- `scopeCheck` 按类型和约定集合比较。访次合并已观察的种类与 `missingVisits`。原双访次计划只交首份，后来补齐第二份，范围仍为 `same`。原约定只有 `live`，后来加上 `ended`，则为 `different`。业务组以 `scopes` 为准，换序不算变化，增减组算变化。
+- `planCheck` 对照原投影和完整报告共同绑定的 `planSha`。两轮计划摘要相同为 `same`，均未绑定为 `not-bound`。更换、新增或移除绑定均为 `different`。不比较文件整体摘要来推断范围，工作台也不代替 QA 从原计划复算摘要。
+- 任一项为 `different` 时，`coverage=changed` 表示原约定或计划已变。停止套用旧预期，回原单核实或走下方新问题路径。证据不足时为 `unverified`。这两种情况都不提供 `context.parentExpectedHash`。`parentResultHash` 仍只关联紧邻上轮结果，不能替代预期引用。
+- 仅 `locked`、`scopeCheck=same` 且 `planCheck` 为 `same` 或 `not-bound` 时，预览才给出供人工核对的 `context.parentExpectedHash`，对应原单 `materials.expected.hash`。此时 `coverage` 仍为 `unverified`。旧版没有对照字段时按未核处理。
+
+**同一接收人补正。** `recipientIdentity`、`authorization` 和 `eligibility` 均保持 `unverified`。角色相同不能证明是同一个人，范围相同也不能证明原预期覆盖新问题。获准看私有记录后，用 `assist show round-01 --notes` 在原单核对退补理由、预期和依据。确认接收人、覆盖范围和授权后才继续。看过答案的人不能通过再写一次预期恢复独立性。
+
+1. 仅补已确认覆盖的缺项时，取返回的 `from` 和含 `parentExpectedHash` 的 `context`，按[普通续单](#rounds)另给新编号、标题和限定缺项的正文。例如“仅补第 2 行的遗漏说明，引用原预期，不能确认的部分保留未核”。不抄录预期、依据或私有退补备注，无需再执行 `expect` 或 `release`。
+2. 获准后用 `assist create round-02 correction.json` 建普通文本单。确需另交文件且已获准直接开放时，才按[文件单](#materials)添加 `materials.independent=false` 和明确的输入清单并指定 `--root`。普通输入会在建单时发布。引用不携带原文件，也不允许接收人自行读取其他目录或原单私有记录。
+3. 用 `assist show round-02` 查看 `context.parentId / parentResultHash / parentExpectedHash` 和状态。接收方引用原单号、原预期摘要，只补获准缺项。无权查看或不能确认原预期时停止。建单和重启对账都会复核紧邻父单及摘要。签收、投递和业务验收仍各自核实。
+
+**另有新问题。** 退补中确需新的独立推导，另行核实复核人未接触相关答案、具备资格且获准后，在上述预览参数加 `--new-review`。仅此时退补返回新的独立 `create` 草稿，审核后应用也须保留该参数。若紧邻上一轮已签收且有新问题，直接用 `--after ID` 发起 `review`，允许反向，不加 `--new-review`。两者均不引用原预期，不自动开放实际材料。身份、范围或权限不明就保留未核。
+
+<a id="qa-existing"></a>
+
+#### 手中的版本是否已交给当前轮
+
+沿用第一步的 `qa-draft` 命令，去掉 `--after` 和 `--supply-to`。相同项目、原单号和尝试号只对照最新轮。看返回的 `id`、`round / maxRounds`、`from` 和 `materialVersion`。`version` 是工作台写操作用的任务版本。`reportCheck` 只说明本地报告与独立给定的摘要是否相符。
+
+| `comparison.status` | 依据和下一步 |
+| --- | --- |
+| `same` | 方向、材料版号、报告和投影原字节均与当前轮一致。按 `status` 和 `guidance` 接续，勿重投。材料一致不能代替业务复算、签收或身份核实 |
+| `different` | 先看 `comparison.versionMatches` 和 `comparison.fromMatches`。两项均为真时，查看 `comparison.report`、`comparison.projection` 各自的 `same` 或 `different`。哪怕只改换行也算字节差异。核实确需修订后按[退补条件](#rounds)处理，不覆盖原件 |
+| `unverified` | 证据不足，不返回逐件相等性。仍可核对公开的方向和版号。按 `comparison.reason` 处理，不因差异或未核实重建任务 |
+
+- `unreleased`、`unread` 分别表示未开放或尚未全部验读。先走[独立复核](#independent)。`missing` 看已公开的 `missing` 编号，确认同版后[预览补件](#qa-pair)。`unreadable` 先解决文件读取问题。
+- `unavailable`、`recheck` 表示暂停、在途、文件异常或本次快照及原件未能确认。先[按原单追溯](#trace)，核实共享副本和本机留存原件，再查同一单。没有 `comparison` 的旧版只能确认有单，需升级 CLI 和服务并重启后再查。
+- `no-pair` 表示文本单或非独立文件单。`role-conflict` 表示指定角色与登记不符。`unknown-roles` 表示仅凭现有证据无法确认两件的角色。都不能据此推断文件不同。
+
+`comparison.basis` 表明角色依据。`registered` 沿用 QA 建单或补件的登记。未登记的旧单仅当恰有两件实际材料、能按原字节唯一对应时返回 `exact-bytes`。如有无关附件、重复件或文件改动，先查原清单。能独立确认时在基础命令末尾同时加 `--report-key K7 --projection-key m3` 再查。`specified` 表示本次对照依赖这两个指定角色，不会写回原单。不得按名称或排列猜角色。
+
+查已有单不上传候选字节、摘要或角色。仅在当前轮全部验读后，服务才复核已交实际文件的私有原件和共享副本，CLI 使用已经公开的验读摘要作本地比较。不会透露封存内容，不能用补件选项试探没有缺件的文件。若要了解历史各轮，另用 `find --trace`。
+
+<a id="qa-pair"></a>
+
+#### 旧单或分次交付怎样核对配对
+
+原单必须是同项目、同次尝试、同方向和同批次的独立文件单，已发送、未暂停且已获准开放实际材料。CLI 和原工作台需同时升级并重启。原单尚未开放时不查实际原件。沿用原编号，不要求重新建单。
+
+例如通用建单时已交报告 `K7`，投影 `m3` 待补。在原拟稿参数中去掉 `--max-rounds` 和 `--after`，用 `--supply-to` 指明原单，并按原清单表明两个角色。即使只补一件，本地仍需提供配对的两份文件。
+
+```sh
+node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection.json --root ../qa-private --external-id sim-1 --attempt-id try-1 --projection-sha256 PROJECTION_SHA256 --report-sha256 REPORT_SHA256 --scope business:mobile --from dot --material-version v1 --supply-to legacy --report-key K7 --projection-key m3
+```
+
+1. **核对已交件。** 服务端在预览和实际写入前都比对私有账本、留存原字节、共享副本及本次同角色文件。上例 `verified` 应为 `["K7"]`，`slots` 只有 `m3`。先交投影同理。已有文件只核对，不重新发布，不把未验读的摘要或正文返回给调用方。
+2. **消除歧义。** 两份都缺时可按两个编号一次补交。只写一个编号时，先沿用已登记的另一角色。若存在未归属的已交实际文件，须能按原字节唯一确认另一件。重复副本须按原约定明确两个编号。不能凭文件名、排列或同一任务号推断角色。无关附件不参与显式指定的配对。
+3. **同版续补。** 获准后按第三步用同参数执行 `qa-apply`。新件沿用约定的编号、阶段、来源和文件版号。首次通过 QA 入口补交时，配对记录与新件一起保存。只交一件且另一角色尚未确定时，请用同一对文件继续 `qa-draft`，此时通用 `supply` 暂不能补交。配对齐全后可用通用入口补其他无关缺件，不能覆盖已交文件。
+4. **核对失败。** 先找回同次原文件。共享副本丢失时按[恢复说明](#materials)核对，私有原件缺失或不一致时检查[完整工作区备份](#faults)。两件已交齐就查原单。需修订报告时按[退补与续单](#rounds)处理，不覆盖旧版。
+
+**保护范围。** QA 内容和审核时点的校验适用于配套 CLI。普通建单、普通补件和手写 API 请求不自动获得 QA 报告验证。服务端对已登记的配对继续防止混批。已存在的未绑定旧单不会被批量重写，未参与配对的附件、历史来源及业务判定仍由 QA 核实。
 
 <a id="return"></a>
 
@@ -379,7 +477,7 @@ const input = { id, from, to, title, body, context, packageId }
 const output = { id, inputHash, materialHash, result }
 ```
 
-缺少的可选字段取 `undefined`，序列化时省略。`context` 按 `projectId, externalId, attemptId, materialVersion, round, maxRounds` 排列，续单再依次追加 `parentId, parentResultHash, kind`。只有材料单含工作台生成的 `packageId` 和[材料摘要](#independent) `materialHash`。旧单摘要不变。
+缺少的可选字段取 `undefined`，序列化时省略。`context` 按 `projectId, externalId, attemptId, materialVersion, round, maxRounds` 排列，续单再依次追加 `parentId, parentResultHash, kind`。[引用上轮预期的普通补正单](#qa-return)最后追加可选的 `parentExpectedHash`。只有材料单含工作台生成的 `packageId` 和[材料摘要](#independent) `materialHash`。旧单摘要不变。
 
 **写入规则。** 每份协议 JSON 最多 128 KiB。标题单行最多 100、正文或结果最多 16000、理由最多 500 个 UTF-16 码元。文本不能全空、含 NUL 或非法 Unicode。投件可先写同目录 `编号.task.part`，结果使用 `编号.result.part`，签收使用 `编号.receipt.part`。完成后无覆盖发布。碰到同名文件先比对，不能覆盖旧结果。工作台只从约定的 JSON 文件收件，拒绝符号链接、硬链接、越序决定和错误版本。普通 JSON 文件不提供跨账号隔离。
 
@@ -587,7 +685,7 @@ node bin/agent-collab.mjs assist request-supplement round-01 7 "只给出了不�
 node bin/agent-collab.mjs assist show round-01 --notes
 ```
 
-核对状态 `returned`、原结果及退补要求。退补保留原件，结束该轮，不写签收文件，不自动投递或建单。迟到回执会引起冲突，须保留并核对后将冲突件移出，不能改写退补。
+核对状态 `returned`、原结果及退补要求。退补保留原件，结束该轮，不写签收文件，不自动投递或建单。迟到回执会引起冲突，须保留并核对后将冲突件移出，不能改写退补。需[引用原预期补正](#qa-return)时请用命令行。没有新报告的普通手写单经独立核实适用后，可从 `show` 取紧邻单的 `materials.expected.hash` 放入 `context.parentExpectedHash`，只能用于普通 `supplement`。工作台能核验引用和历史锁定事实，不能从手写正文证明新问题的含义或计划范围。已发现范围或计划变化时，不得靠手填摘要跳过核对。
 
 **第二轮补件**时点「新建补件单」，或将下例保存为 `round-02.json` 并执行 `node bin/agent-collab.mjs assist create round-02 round-02.json`。将 `parentResultHash` 占位文本替换为上一轮 `show` 返回的完整 `resultHash`，共 64 位小写十六进制字符。补件沿用原方向，材料版本须与上一轮不同。
 

@@ -272,6 +272,7 @@ function markdown(t: Extract<ReturnType<typeof snapshot>, { history: unknown }>)
       '    轮次 ' + c.round + '/' + c.maxRounds + '  材料版本 ' + c.materialVersion,
       '    上一单 ' + (c.parentId ?? '无') + '  下一单 ' + (t.nextId ?? '无'))
     if (c.kind) lines.push('    类型 ' + c.kind + '  上轮结果 SHA-256 ' + c.parentResultHash)
+    if (c.parentExpectedHash) lines.push('    补正引用上轮锁定预期 SHA-256 ' + c.parentExpectedHash)
   }
   const m = t.materials
   if (m) {

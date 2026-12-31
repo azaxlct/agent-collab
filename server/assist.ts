@@ -106,6 +106,10 @@ export async function assist(args: string[], port: number, options: QueryOptions
     return data
   }
 
+  if (verb === 'qa-draft' || verb === 'qa-apply') {
+    const { qaHandoff } = await import('./qa.ts')
+    return qaHandoff(origin, args, options, command)
+  }
   if (verb === 'create') {
     const id = taskId(key)
     if (!argument || observation !== undefined) throw new Error('用法：assist create <id> <file>')

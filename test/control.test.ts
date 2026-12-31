@@ -11,6 +11,7 @@ import { createInterface } from 'node:readline'
 import test, { type TestContext } from 'node:test'
 import { clientChecks } from '../server/clients.ts'
 import { serve } from '../server/http.ts'
+import { observeCase, json, sha } from './qa.fixture.ts'
 
 // Never inherit a real notification destination in isolated CLI tests.
 delete process.env.COLLAB_BARK_REPO
@@ -252,6 +253,126 @@ test('从调用目录读取 UTF-8 请求文件，不泄漏正文，不重复创�
   }
   assert.equal(JSON.parse(readFileSync(original, 'utf8')).body, draft.body)
   assert.equal((await cli(['assist','list'])).tasks.length, 1)
+})
+
+test('QA 草稿 CLI 只读且可复核，重启和文件变化使旧草稿失效，首阶段无报告和投影', async t => {
+  const { root, env, cli, opens } = fixture(t)
+  const source = join(root, '私有材料')
+  mkdirSync(source)
+  const { report, projection, input } = observeCase(true)
+  const reportPath = join(source, 'private-report.json')
+  const projectionPath = join(source, 'private-projection.json')
+  writeFileSync(reportPath, json(report))
+  writeFileSync(projectionPath, json(projection))
+  const args = ['private-report.json', 'private-projection.json', '--root', relative(tmpdir(), source),
+    '--report-sha256', sha(json(report)),
+    '--external-id', input.externalId, '--attempt-id', input.attemptId, '--from', 'dot', '--material-version', 'v1',
+    '--scope', input.scope, '--plan-sha', input.planSha!, '--projection-sha256', input.projectionSha256]
+  const preview = ['assist', 'qa-draft', ...args]
+  const apply = (hash: string, code = 0) => cli(['assist', 'qa-apply', ...args, '--reviewed', hash], code)
+  const call = (...argv: string[]) => cli(['assist', ...argv])
+  const exchange = (name: string) => join(env.COLLAB_EXCHANGE, name)
+  const checkClean = (output: unknown) => {
+    const raw = JSON.stringify(output)
+    assert.doesNotMatch(raw, /private-|API-009|PARTIAL|BLOCKED|REVIEW_REQUIRED|私有材料|\.json|\/Users\//)
+    for (const secret of [projection.meta.sourceSha256, input.projectionSha256, input.planSha!, sha(json(report))])
+      assert.ok(!raw.includes(secret))
+  }
+  await cli('start')
+  const first = await cli(preview)
+  assert.equal(first.action, 'create')
+  assert.equal(first.reportCheck, 'matched')
+  const removed = structuredClone(report)
+  removed.results[0].checks.pop()
+  writeFileSync(reportPath, json(removed))
+  const refused = await cli(preview, 1)
+  assert.match(refused.error, /完整报告原字节/)
+  assert.equal(refused.reviewHash, undefined)
+  checkClean(refused)
+  writeFileSync(reportPath, json(report))
+  assert.equal(first.next, 'stop')
+  checkClean(first)
+  assert.deepEqual(await cli(preview), first)
+  const duplicate = await cli([...preview, '--attempt-id', 'wrong'], 1)
+  assert.match(duplicate.error, /重复/)
+  checkClean(duplicate)
+  const mismatch = await cli(preview.map(a => a === 'try-1' ? 'try-2' : a), 1)
+  assert.equal(mismatch.reviewHash, undefined)
+  checkClean(mismatch)
+  await cli('stop')
+  await cli('start')
+  await apply(first.reviewHash, 1)
+  const { id, reviewHash } = await cli(preview)
+  writeFileSync(reportPath, JSON.stringify(report))
+  await apply(reviewHash, 1)
+  writeFileSync(reportPath, json(report))
+  writeFileSync(projectionPath, JSON.stringify(projection))
+  await apply(reviewHash, 1)
+  writeFileSync(projectionPath, json(projection))
+  assert.equal((await call('inbox')).tasks.length, 0)
+  assert.equal(existsSync(exchange(id + '.input.json')), false)
+  assert.equal((await apply(reviewHash)).status, 'pending')
+  const existing = await cli(preview)
+  assert.equal(existing.action, 'existing')
+  assert.equal(existing.reviewHash, undefined)
+  assert.equal(existing.comparison.reason, 'unreleased')
+  checkClean(existing)
+  await apply(reviewHash, 1)
+  const visible = await call('show', id, '--notes')
+  assert.equal(visible.version, 1)
+  assert.equal(visible.materials.files.length, 1)
+  assert.equal(visible.materials.files[0].key, 'brief')
+  checkClean(visible)
+  const brief = readFileSync(exchange(id + '.asset-brief.bin'))
+  checkClean(JSON.parse(brief.toString()))
+  assert.deepEqual(JSON.parse(brief.toString()), first.brief)
+  assert.equal(existsSync(exchange(id + '.asset-report.bin')), false)
+  assert.equal(existsSync(exchange(id + '.asset-projection.bin')), false)
+  const gate = await call('gate', id, '1', JSON.stringify({
+    target: 'muse', dedicated: true, loggedIn: true, idle: true, input: 'empty', unchanged: true, background: true
+  }))
+  assert.equal(gate.next, 'fill-once')
+  await call('sent', id, '2')
+  await call('read', id, '3', 'muse', 'brief', sha(brief))
+  const expect = join(source, 'expected.json')
+  writeFileSync(expect, json({ expectation: '独立预期', basis: '合成依据' }))
+  await call('expect', id, '4', 'muse', expect)
+  assert.equal(existsSync(exchange(id + '.actual.json')), false)
+  await call('release', id, '5', '仅本次隔离合成材料')
+  for (const [i, key, expected] of [[6, 'report', report], [7, 'projection', projection]] as const) {
+    const waiting = await cli(preview)
+    assert.equal(waiting.comparison.reason, 'unread')
+    checkClean(waiting)
+    const bytes = readFileSync(exchange(id + '.asset-' + key + '.bin'))
+    assert.deepEqual(bytes, json(expected))
+    await call('read', id, String(i), 'muse', key, sha(bytes))
+  }
+  const ready = await call('show', id)
+  const result = { inputHash: ready.inputHash, materialHash: ready.materials.materialHash, result: '验证交付' }
+  writeFileSync(exchange(id + '.result.json'), json(result))
+  await call('list')
+  const receipt = await call('show', id)
+  assert.equal(receipt.status, 'receipt')
+  writeFileSync(exchange(id + '.receipt.json'), json({ resultHash: receipt.resultHash, decision: 'accept', reason: '合成签收' }))
+  await call('list')
+  const accepted = await cli(preview)
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.comparison.status, 'same')
+  assert.equal(accepted.comparison.basis, 'registered')
+  checkClean(accepted)
+  const amended = structuredClone(report)
+  amended.results[0].checks[0].reason = 'private-amended'
+  writeFileSync(reportPath, json(amended))
+  const changed = await cli(preview.map(s => s === sha(json(report)) ? sha(json(amended)) : s))
+  assert.equal(changed.reportCheck, 'matched')
+  assert.equal(changed.comparison.status, 'different')
+  assert.equal(changed.comparison.report, 'different')
+  assert.equal(changed.comparison.projection, 'same')
+  assert.equal(changed.version, accepted.version)
+  checkClean(changed)
+  writeFileSync(reportPath, json(report))
+  await cli([...preview, '--after', id], 1)
+  assert.equal(existsSync(opens), false)
 })
 
 test('外部 CLI 按原单查证大文件交接，重启后锁定预期、同版补件与签收均只确认一次', async t => {
