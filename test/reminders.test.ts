@@ -94,9 +94,57 @@ test('补获审核信号时提前通知，普通 review 和 receipt 不能直接
   f.refresh()
   assert.deepEqual(f.notices, [{ kind: 'review', source: 'codex' }])
   f.tick(1000)
-  assert.deepEqual(f.notices.slice(1), [
-    { kind: 'blocked', source: 'workspace' }, { kind: 'blocked', source: 'dot' }
-  ])
+  assert.deepEqual(f.notices.slice(1), [{ kind: 'blocked', source: 'workspace' }])
+})
+
+test('已发阻塞提醒后才确认需本人审批，立即补发一次审核提醒，重启和迟到交付不重复', (t) => {
+  const f = fixture(t)
+  const held = f.task('held', { holdInfo: { version: 1, since: Date.now() } })
+  f.board.tasks = [held]
+  f.refresh()
+  f.tick(180000)
+  assert.deepEqual(f.notices, [{ kind: 'blocked', source: 'workspace' }])
+  f.restart()
+  held.version++
+  held.holdInfo!.approval = 'dot'
+  f.refresh()
+  const expected = [{ kind: 'blocked', source: 'workspace' }, { kind: 'review', source: 'dot' }]
+  assert.deepEqual(f.notices, expected)
+  held.version++
+  held.previous = 'receipt'
+  f.refresh()
+  f.restart()
+  f.tick(3600000)
+  assert.deepEqual(f.notices, expected)
+  assert.equal(f.report().waiting, 0)
+})
+
+test('兼容旧版暂停记录，重启不重发，随后补记的明确审核仍可提醒', (t) => {
+  const f = fixture(t)
+  const since = Date.now() - 200000
+  const a = f.task('held', { id: 'a', holdInfo: { version: 1, since } })
+  const b = f.task('held', { id: 'b', holdInfo: { version: 1, since, approval: 'dot' } })
+  f.board.tasks = [a, b]
+  writeFileSync(f.record, JSON.stringify({ seen: ['a:held:1', 'b:held:1'] }))
+  f.restart()
+  f.restart()
+  assert.deepEqual(f.notices, [])
+  a.holdInfo!.approval = 'muse'
+  a.version++
+  f.refresh()
+  f.restart()
+  assert.deepEqual(f.notices, [{ kind: 'review', source: 'muse' }])
+})
+
+test('待签收超时只在复核请求已实际发出后才指向原发起方', (t) => {
+  const f = fixture(t, 5)
+  for (const [i, receiptDelivery] of ([undefined, 'review', 'verified', 'sent'] as const).entries()) {
+    f.board.tasks = [f.task('receipt', { version: i + 1, receiptDelivery })]
+    f.refresh()
+    f.tick(5000)
+    assert.equal(f.notices.length, i + 1)
+    assert.deepEqual(f.notices[i], { kind: 'blocked', source: receiptDelivery === 'sent' ? 'dot' : 'workspace' })
+  }
 })
 
 test('离线后补判超时，同批同来源合并，静置待办和终态不触发，出现进展重算等待', (t) => {

@@ -9,7 +9,7 @@ Agent Collab 是一个在本机运行的文本任务工作台。Dot 和 Muse 可
 | 交接一份文本 | [手动操作](#first) · [委托 Codex](#delegate) · [请发起方签收](docs/OPERATIONS.md#receipt) |
 | 需要本人审核或协作长时间无进展 | [启用 Bark 提醒](docs/OPERATIONS.md#bark) · [接入 Codex 审批事件](docs/OPERATIONS.md#codex-hook) |
 | 处理占用、断线和迟到结果 | [回到原单](docs/OPERATIONS.md#return) · [异常与备份](docs/OPERATIONS.md#faults) |
-| 了解实现和限制 | [需求与开发计划](docs/DEVELOPMENT_PLAN.md) · [八轮实验记录](docs/EXPERIMENTS.md) |
+| 了解实现和限制 | [需求与开发计划](docs/DEVELOPMENT_PLAN.md) · [实验记录](docs/EXPERIMENTS.md) |
 
 **工作台自动完成**本机文件收取、编号去重、版本校验、历史保存和有效回执归档。关机期间到达的文件会在下次启动时补收。暂停的任务保留原编号和原因。
 
@@ -50,7 +50,7 @@ npm run doctor
 npm run start:background -- --bark OWNER/REPO --blocked-after 180
 ```
 
-明确需要本人审核时立即请求通知。无法区分卡顿和等待时，按可配置的无进展时长提醒，默认 180 秒。已暂停的任务继续保留，不自动同意、续投或重发。普通待办不催办。默认关闭外部通知，启用条件、计时起点和检测范围见[操作手册](docs/OPERATIONS.md#bark)。
+操作者登记本人审核或工作台收到已配置的 Codex 审批事件后，立即请求通知。工作台不会监看聊天内容。无法区分卡顿和等待时，按可配置的无进展时长提醒，默认 180 秒。已暂停的任务继续保留，不自动同意、续投或重发。普通待办不催办。默认关闭外部通知，启用条件、计时起点和检测范围见[操作手册](docs/OPERATIONS.md#bark)。
 
 <a id="clients"></a>
 

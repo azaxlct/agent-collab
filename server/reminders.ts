@@ -55,8 +55,10 @@ function candidates(board: Board, seconds: number, book: RecordBook, now: number
     if (!['held', 'review', 'sent', 'receipt'].includes(task.status)) continue
     const hold = task.status === 'held' ? task.holdInfo : undefined
     const key = [task.id, task.status, hold?.version ?? task.version].join(':')
-    // A delivery intention called "review" is not an approval request.
-    const source = task.status === 'sent' ? task.to : task.status === 'receipt' ? task.from : 'workspace'
+    // Until a request is actually sent, the other party has nothing to act on.
+    let source: Source = 'workspace'
+    if (task.status === 'sent') source = task.to
+    if (task.status === 'receipt' && task.receiptDelivery === 'sent') source = task.from
     items.push({
       key, source: hold?.approval ?? source, kind: hold?.approval ? 'review' : 'blocked',
       due: hold?.approval ? now : board.paused ? Infinity : (hold?.since ?? task.updatedAt) + delay
@@ -154,14 +156,19 @@ export class Reminders {
     const before = JSON.stringify(this.#book)
     const now = Date.now()
     const items = candidates(board, this.config.seconds, this.#book, now)
-    const active = new Set(items.map((item) => item.key))
-    this.#book.seen = this.#book.seen.filter((key) => active.has(key))
     const sent = new Set(this.#book.seen)
+    this.#book.seen = []
     const due = new Map<string, Notice>()
     let next = Infinity
     this.#waiting = 0
-    for (const { key, kind, source, due: at } of items) {
-      if (sent.has(key)) continue
+    for (const { key: step, kind, source, due: at } of items) {
+      // A confirmed approval can follow a timeout on the same hold. Migrate
+      // untyped records to the current kind without replaying old alerts.
+      const key = step + ':' + kind
+      if (sent.has(key) || sent.has(step)) {
+        this.#book.seen.push(key)
+        continue
+      }
       if (at > now) {
         if (Number.isFinite(at)) this.#waiting++
         next = Math.min(next, at)
