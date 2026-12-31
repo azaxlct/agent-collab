@@ -1,6 +1,6 @@
 # Agent Collab
 
-Agent Collab 是一个在本机运行的文本任务工作台。Dot 和 Muse 可以互换发起方与接收方，共用一个文件夹。你可以离开一段时间，再按原编号查看交付、签收或暂停的原因。
+Agent Collab 在本机管理 Dot 和 Muse 之间的文本及文件交接。双方可以互换角色，共用一个文件夹。你可以随时暂停，回来后按原编号核对每轮交付、卡住的步骤和下一步。
 
 | 想做什么 | 入口 |
 | --- | --- |
@@ -8,6 +8,8 @@ Agent Collab 是一个在本机运行的文本任务工作台。Dot 和 Muse 可
 | 让其他程序调工作台、创建任务或查进度 | [命令与返回值](docs/OPERATIONS.md#control) · [建单和文件协议](docs/OPERATIONS.md#files) |
 | 沿用外部编号、核对交接或导出记录 | [关联原单](docs/OPERATIONS.md#linked) · [登记进度](docs/OPERATIONS.md#progress) · [只读查询与导出](docs/OPERATIONS.md#export) |
 | 需要补充材料或反向复核 | [退补和下一轮](docs/OPERATIONS.md#rounds) |
+| 交接多份文件，先独立判断再比对 | [准备清单与补件](docs/OPERATIONS.md#materials) · [独立复核](docs/OPERATIONS.md#independent) |
+| 查哪些单在等我、为何中断、恢复到哪一步 | [需要我处理](docs/OPERATIONS.md#inbox) · [按原单追溯](docs/OPERATIONS.md#trace) |
 | 交接一份文本 | [手动操作](#first) · [委托 Codex](#delegate) · [请发起方签收](docs/OPERATIONS.md#receipt) |
 | 需要本人审核或协作长时间无进展 | [本地演练](docs/OPERATIONS.md#bark-dry-run) · [启用 Bark 提醒](docs/OPERATIONS.md#bark) · [接入 Codex 审批事件](docs/OPERATIONS.md#codex-hook) |
 | 处理占用、断线和迟到结果 | [回到原单](docs/OPERATIONS.md#return) · [异常与备份](docs/OPERATIONS.md#faults) |
@@ -16,6 +18,8 @@ Agent Collab 是一个在本机运行的文本任务工作台。Dot 和 Muse 可
 **工作台自动完成**本机文件收取、编号去重、版本校验、历史保存和有效回执归档。关机期间到达的文件会在下次启动时补收。暂停的任务保留原编号和原因。
 
 **需要多轮时**，新建任务时勾选「关联外部原单」，填好项目、外部编号、尝试号、材料版本和总轮数。每轮有独立编号。收到结果后可以签收再建复核单，也可以退补并在材料备齐后新建补件单。工作台保留每轮结果，不自动续单。
+
+**交接文件时**，先用 `node bin/agent-collab.mjs assist schema pack` 查看草稿格式，再用命令行指定材料目录并建单。接收方逐份回报实读摘要。独立复核时，实际材料留在私有账本，须先锁定预期和依据，再经本人同意开放。命令行和管理页都可以登记复核进度。
 
 **向会话发送消息和作出签收决定需要指定操作者。** 本人或获准的 Codex 负责投递，发起方读回并独立决定是否接受，也可由本人在工作台裁定。启动服务默认只打开本机管理页，不会打开 Dot 或 Muse 会话、操控键鼠或自动同意结果。
 
@@ -34,7 +38,7 @@ npm run doctor
 
 自检通过后，按用途选择一种启动方式。每次启动都会重新自检。缺少依赖或页面资源时，按输出中的提示修复再启动。
 
-**从旧版升级到 v0.3.0** 时，先停止旧服务并[备份整个工作区](docs/OPERATIONS.md#faults)，更新代码后执行上面的安装、构建和自检，再按原配置启动并刷新管理页。此版本包含 [v0.2 和 v0.3](docs/DEVELOPMENT_PLAN.md#versions) 的功能。旧任务沿用原编号和摘要，不自动补写关联或进度。
+**升级到 v0.5.0** 时，先停止旧服务并[备份整个工作区](docs/OPERATIONS.md#faults)，包括私有账本和外置共享目录。更新代码后执行上面的安装、构建和自检，再按原配置启动并刷新管理页。本版一起提供 [v0.4 和 v0.5](docs/DEVELOPMENT_PLAN.md#v05) 的功能。旧单沿用原编号和摘要，不补写历史。旧版不认识新材料及复核条件，回退时要用升级前的完整备份，另存升级后产生的交付。
 
 | 操作 | 两个平台通用的命令 |
 | --- | --- |
@@ -63,7 +67,7 @@ npm run doctor
 npm run start:background -- --bark OWNER/REPO --blocked-after 180
 ```
 
-操作者登记本人审核或工作台收到已配置的 Codex 审批事件后，立即请求通知。工作台不会监看聊天内容。无法区分卡顿和等待时，按可配置的无进展时长提醒，默认 180 秒。已暂停的任务继续保留，不自动同意、续投或重发。普通待办不催办。默认关闭外部通知，启用条件、计时起点和检测范围见[操作手册](docs/OPERATIONS.md#bark)。
+启用后，登记本人审核、收到已配置的 Codex 审批事件或独立预期待批准开放时会请求通知。工作台不会监看聊天内容。无法区分卡顿和等待时，按可配置的无进展时长提醒，默认 180 秒。已暂停的任务继续保留，不自动同意、续投或重发。普通待办不催办。默认关闭外部通知，启用条件、计时起点和检测范围见[操作手册](docs/OPERATIONS.md#bark)。
 
 <a id="clients"></a>
 

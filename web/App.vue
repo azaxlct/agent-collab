@@ -2,6 +2,7 @@
 import { computed, ref, useTemplateRef, watchEffect } from 'vue'
 import {
   Inbox,
+  ListTodo,
   CircleDashed,
   CirclePause,
   CircleHelp,
@@ -24,7 +25,8 @@ import {
   Power
 } from '@lucide/vue'
 import type { Role, Status } from '../shared/model.ts'
-import { hasFileProblem, useBoard, role, status, when } from './board'
+import { attention } from '../shared/attention.ts'
+import { elapsed, hasFileProblem, useBoard, useDisplayClock, role, status, when } from './board'
 import Actions from './Actions.vue'
 import Detail from './Detail.vue'
 import Tray from './Tray.vue'
@@ -34,8 +36,10 @@ const {
   board, online, loaded, locked, saving, networkError, connect, issue, stopped, stopInstance, stopService
 } = useBoard()
 const modal = useTemplateRef<InstanceType<typeof Actions>>('modal')
+const now = useDisplayClock()
 const bins = [
   { id: 'all', name: '全部任务', icon: Inbox },
+  { id: 'attention', name: '需要我处理', icon: ListTodo },
   { id: 'pending', name: status.pending, icon: CircleDashed },
   { id: 'held', name: status.held, icon: CirclePause },
   { id: 'review', name: status.review, icon: CircleHelp },
@@ -51,11 +55,15 @@ function bucket(key: Status) {
 }
 const active = ref<Filter>('all')
 const heading = computed(() => bins.find((b) => b.id === active.value)!.name)
+const followups = computed(() => Object.fromEntries(
+  board.value.tasks.map(t => [t.id, attention(board.value, t, now.value)])
+))
 const counts = computed(() => {
   const summary = new Map<string, number>()
   for (const t of board.value.tasks) {
     const bin = bucket(t.status)
     summary.set(bin, (summary.get(bin) || 0) + 1)
+    if (followups.value[t.id].needed) summary.set('attention', (summary.get('attention') || 0) + 1)
   }
   summary.set('all', board.value.tasks.length)
   return summary
@@ -71,7 +79,8 @@ const filtered = computed(() => {
   return board.value.tasks
     .filter(
       (t) =>
-        (active.value === 'all' || bucket(t.status) === active.value) &&
+        (active.value === 'all' || bucket(t.status) === active.value ||
+          (active.value === 'attention' && followups.value[t.id].needed)) &&
         (!from.value || t.from === from.value) &&
         (!term ||
           [
@@ -79,7 +88,9 @@ const filtered = computed(() => {
             t.context?.projectId, t.context?.attemptId, t.context?.materialVersion
           ].some((v) => v?.toLowerCase().includes(term)))
     )
-    .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
+    .sort((a, b) => (active.value === 'attention'
+      ? followups.value[a.id].since - followups.value[b.id].since
+      : b.updatedAt - a.updatedAt) || a.id.localeCompare(b.id))
 })
 // Keep even the initially selected task stable when a file event changes list order.
 watchEffect(() => {
@@ -227,7 +238,7 @@ async function scan() {
         <button @click="category(active)">清除筛选</button>
       </template>
       <template v-else-if="active !== 'all'">
-        <h2>暂无{{ heading }}任务</h2>
+        <h2>{{ active === 'attention' ? '暂无需要我处理的任务' : '暂无' + heading + '任务' }}</h2>
         <button @click="category('all')">查看全部任务</button>
       </template>
       <template v-else>
@@ -250,10 +261,11 @@ async function scan() {
             <span class="route"
               ><i :class="task.from"></i>{{ role[task.from] }} <ArrowRight /> {{ role[task.to] }}</span
             >
-            <time>{{ when(task.updatedAt, true) }}</time>
+            <time v-if="active === 'attention'">{{ elapsed(followups[task.id].since, now) }}</time>
+            <time v-else>{{ when(task.updatedAt, true) }}</time>
           </span>
           <strong>{{ task.title }}</strong>
-          <span class="excerpt">{{ task.reason || task.result || task.body }}</span>
+          <span class="excerpt">{{ active === 'attention' ? followups[task.id].next : task.reason || task.result || task.body }}</span>
           <span class="badge" :class="task.status">{{ status[task.status] }}</span>
           <span v-if="task.context" class="note round">第 {{ task.context.round }} 轮</span>
         </button>
@@ -261,12 +273,14 @@ async function scan() {
       <Detail
         :key="selected.id"
         :task="selected"
+        :followup="followups[selected.id]"
+        :now="now"
         :next-id="nextId"
         :paused="board.paused || !board.listening"
         :locked="locked"
         :blocked="hasFileProblem(board, selected.id)"
         @back="detailOpen = false"
-        @act="modal?.show($event, selected)"
+        @act="(action, key) => modal?.show(action, selected, key)"
         @jump="changed"
       />
     </div>

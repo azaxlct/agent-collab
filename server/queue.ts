@@ -1,9 +1,16 @@
 import { join, resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import type { ApprovalSource, Board, Role, Status, Task, TaskContext } from '../shared/model.ts'
 import { checkParent, sameAttempt, validateDraft } from './context.ts'
 import { directoryKey, Exchange, requirePortableId } from './files.ts'
 import { Journal, type Entry } from './journal.ts'
+import { canComplete, canPrepare, hasReadActivity } from '../shared/attention.ts'
+import { recordRejected, recordRetry, trackFiles } from './diagnostics.ts'
+import {
+  instructions, preparePack, publicMaterials, publishedNames, reconcileFiles,
+  recordMaterial, restoreFile, scheduleFiles, supply
+} from './materials.ts'
 import {
   Invalid,
   Conflict,
@@ -56,7 +63,7 @@ export class Queue {
     this.#db.close()
   }
   #record(row: Entry, message: string, at = this.#now(),
-    event: Pick<Task['history'][number], 'action' | 'source'> = {}) {
+    event: Omit<Task['history'][number], 'at' | 'message'> = {}, assets?: Map<string, Buffer>) {
     const t = row.task
     // A late result or staged decision can change a held task's version.
     // Keep the original hold until it ends, including on legacy records.
@@ -64,8 +71,8 @@ export class Queue {
     else delete t.holdInfo
     t.updatedAt = at
     t.version++
-    t.history.push({ at: t.updatedAt, message, ...event })
-    this.#db.save(row)
+    t.history.push({ at: t.updatedAt, message, ...(t.context && { phase: phase(t) }), ...event })
+    this.#db.save(row, true, assets)
   }
   #checkParent(context: TaskContext, from: Role) {
     if (!context.parentId) return
@@ -74,23 +81,33 @@ export class Queue {
     requireState(!this.#blocked(id) && !this.#writeInProgress(id),
       '上轮或更早的材料异常、正在写入或未核清，请先核对原单')
   }
-  #add(id: string, data: Record<string, unknown>, source: string, context?: TaskContext) {
-    const base = request(id, data, context),
-      prior = this.#db.get(id)
+  #add(id: string, data: Record<string, unknown>, source: string, context?: TaskContext,
+    pack?: ReturnType<typeof preparePack>) {
+    const prior = this.#db.get(id)
+    const base = request(id, data, context, pack ? prior?.task.packageId ?? randomUUID() : undefined)
     if (prior) {
-      requireState(
-        prior.task.inputHash === base.inputHash,
+      const same = prior.task.inputHash === base.inputHash && prior.packageDigest === pack?.packageDigest
+      if (context && prior.task.id === id)
+        recordRetry(this.#db, prior, this.#now(), same ? 'same-request' : 'different-request')
+      requireState(same,
         '编号已存在，内容或方向不同。请保留原件，改用新编号'
       )
       return
     }
     requirePortableId(id)
+    if (pack) {
+      requireState(!this.#db.settings().paused && !this.#blocked(id) && !this.#writeInProgress(id),
+        '工作区暂停或已存在同号文件，请先核对')
+    }
     if (context) {
       // The workspace has one synchronous writer. Reuse its durable records
       // instead of a second mapping that could be lost on restart.
       const duplicate = this.#db.load().find(({ task: { context: c } }) =>
         c && sameAttempt(c, context) && c.round === context.round)
-      if (duplicate) throw new Conflict('本轮已有任务，请核对原编号 ' + duplicate.task.id)
+      if (duplicate) {
+        recordRetry(this.#db, duplicate, this.#now(), 'same-round')
+        throw new Conflict('本轮已有任务，请核对原编号 ' + duplicate.task.id)
+      }
       if (context.round > 1) requireState(!this.#db.settings().paused, '工作区已暂停，不能创建下一轮')
       requireState(!this.#blocked(id) && !this.#writeInProgress(id), '存在同号文件或工作区异常，请先核对')
       this.#checkParent(context, base.from)
@@ -114,17 +131,48 @@ export class Queue {
       prompt: '',
       history: []
     }
-    this.#record(
-      { task, inputPublished: false, resultPublished: false, receiptPublished: false },
-      source
-    )
+    const row: Entry = { task, inputPublished: false, resultPublished: false, receiptPublished: false }
+    if (pack) {
+      row.packageDigest = pack.packageDigest
+      row.sealed = pack.sealed
+      task.materials = pack.materials
+      scheduleFiles(row, task.materials.files)
+    }
+    this.#record(row, source, now, {}, pack?.assets)
+  }
+  #materials(data: Record<string, unknown>) {
+    const id = taskId(data.id), row = this.#db.get(id)
+    requireState(row && row.task.id === id && row.task.materials, '请核对材料任务编号')
+    const t = row.task
+    requireState(t.version === data.version, '任务已更新，请先核对最新状态', 'stale-version')
+    requireState(!this.#db.settings().paused, '工作区已暂停', 'paused')
+    requireState(!this.#writeInProgress(id), '同号文件正在写入', 'write-in-progress')
+    const at = this.#now()
+    if (data.op === 'material' && data.action === 'restore-file') {
+      requireState(!this.#issues.has('工作区'), '工作区有异常，请先核对')
+      requireState(t.status !== 'expired' && t.status !== 'cancelled', '已撤回或过期，不能恢复发布')
+      const key = restoreFile(row, data.key, this.exchange)
+      return this.#record(row, '已登记恢复缺失原件 ' + key, at, { action: 'restore-file', key })
+    }
+    requireState(!this.#blocked(id), '材料或原单异常，请保留原件并核对', 'files-unresolved')
+    requireState(t.status !== 'held', '材料单已暂停，请核对原单', 'held')
+    if (data.op === 'supply') {
+      requireState(t.status === 'pending' || t.status === 'sent', '仅可在待处理或等待结果时补交缺件')
+      const assets = supply(row, data.files, at)
+      const keys = [...assets.keys()]
+      return this.#record(row, '已补交材料 ' + keys.join('、'), at, { action: 'supply', keys }, assets)
+    }
+    requireState(t.status === 'sent', '仅可在已发送且未暂停时登记材料复核')
+    const { message, event } = recordMaterial(row, data, at)
+    this.#record(row, message, at, event)
   }
   #finish(row: Entry, raw: unknown, file: boolean) {
     const t = row.task
     const result = content(raw, '处理结果')
     requireState(['pending', 'sent', 'review'].includes(phase(t)), '当前任务不接收新结果，请核对原件')
+    requireState(canComplete(t), '材料尚未全部验读或独立复核未完成，不能交付')
     t.result = result
-    t.resultHash = hash({ id: t.id, inputHash: t.inputHash, result })
+    t.resultHash = hash({ id: t.id, inputHash: t.inputHash, materialHash: t.materials?.materialHash, result })
     // An incoming result does not release a hold and cannot trigger a new send.
     if (t.status === 'held') t.previous = 'receipt'
     else {
@@ -216,7 +264,7 @@ export class Queue {
       row = this.#db.get(id)
     requireState(
       row && row.task.id === id && row.task.version === data.version,
-      '请核对任务号和当前版本'
+      '请核对任务号和当前版本', 'stale-version'
     )
     const t = row.task
     const recheck = data.stage === 'resume-receipt'
@@ -333,23 +381,24 @@ export class Queue {
     requireState(row && row.task.id === id, '没有找到该任务')
     const t = row.task,
       action = data.action
-    requireState(t.version === data.version, '任务已更新，请先核对最新状态')
+    requireState(t.version === data.version, '任务已更新，请先核对最新状态', 'stale-version')
     const blocked = this.#blocked(id)
     const progress = action === 'receive' || action === 'claim' || action === 'begin'
     const extension = progress || action === 'request-supplement'
     if (!['hold', 'approval', 'cancel'].includes(String(action)))
-      requireState(!blocked, '存在文件或记录异常，请先核对原件并重新扫描')
+      requireState(!blocked, '存在文件或记录异常，请先核对原件并重新扫描', 'files-unresolved')
     if (extension || ['prepare', 'sent', 'receipt-sent', 'resume', 'resume-unstarted'].includes(String(action)))
-      requireState(!this.#db.settings().paused, '工作区已暂停，请先恢复工作区')
+      requireState(!this.#db.settings().paused, '工作区已暂停，请先恢复工作区', 'paused')
     // A normal in-flight write may follow an actual send. Keep sent and
     // receipt-sent available for recording what has already happened.
     if (extension || ['resume', 'resume-unstarted', 'reset', 'complete', 'accept', 'reject'].includes(String(action)))
-      requireState(!this.#writeInProgress(id), '同号文件正在写入或状态不明，请先核对原件')
+      requireState(!this.#writeInProgress(id), '同号文件正在写入或状态不明，请先核对原件', 'write-in-progress')
     if (progress) {
       requireState(t.status === 'sent' && data.actor === t.to, '仅可为已发任务的接收方登记进度')
       const facts = t.activity ??= {}
       const expected = !facts.receive ? 'receive' : !facts.claim ? 'claim' : !facts.begin ? 'begin' : null
-      requireState(action === expected, '请按收件、认领、开始处理的顺序登记，不要重复确认')
+      requireState(action === expected, '请按收件、认领、开始处理的顺序登记，不要重复确认',
+        facts[action] ? 'already-recorded' : undefined)
       const evidence = content(data.text, '进度依据', 500)
       const at = this.#now()
       facts[action] = { actor: t.to, at, evidence }
@@ -373,7 +422,8 @@ export class Queue {
       // unsent message. Keep the original sent record and require fresh gates.
       case 'resume-unstarted': {
         requireState(
-          t.status === 'held' && t.previous === 'sent' && !t.result && !t.resumedUnstarted && !t.activity?.receive,
+          t.status === 'held' && t.previous === 'sent' && !t.result && !t.resumedUnstarted &&
+            !t.activity?.receive && !hasReadActivity(t),
           '仅允许对方已明确未开始、已发送且暂停的原任务继续一次'
         )
         const evidence = content(data.text, '已核实未开始及本次授权依据', 500)
@@ -392,6 +442,7 @@ export class Queue {
       }
       case 'prepare': {
         requireState(t.status === 'pending', '已有投递记录，请先核对，禁止重复发送')
+        requireState(canPrepare(t), '请先补齐输入材料并核对清单，再登记投递')
         if (this.#writeInProgress(id))
           return this.#hold(row, '同号文件正在写入或状态不明，禁止投递')
         t.status = 'review'
@@ -414,7 +465,8 @@ export class Queue {
         return this.#record(row, '操作者确认已发送，等待结果')
       }
       case 'reset': {
-        requireState(['review', 'sent'].includes(t.status) && !t.activity?.receive, '当前状态不能重新排队')
+        requireState(['review', 'sent'].includes(t.status) && !t.activity?.receive && !hasReadActivity(t),
+          '当前状态不能重新排队')
         const note = content(data.text, '未发送的核实依据', 500)
         t.status = 'pending'
         t.reason = ''
@@ -439,7 +491,7 @@ export class Queue {
 
   // Database entries remain authoritative across restarts. Published input
   // cannot be silently regenerated after deletion or replaced by edited text.
-  #sync(row: Entry, names: Set<string>) {
+  #sync(row: Entry, names: Set<string>, mayPublish: boolean) {
     const t = row.task,
       id = t.id
     const input = id + '.input.json',
@@ -470,6 +522,11 @@ export class Queue {
       }
       requireState(this.exchange.read(input) === inputText(t), '输入快照被改动，请按保存的原件恢复')
       if (this.#blocked(id)) return
+      if (t.materials) {
+        reconcileFiles(row, this.#db, this.exchange, name => { field = name },
+          mayPublish && !retired && t.status !== 'held')
+        field = input
+      }
       if (!row.relayId && !retired) {
         row.relayId = this.#db.relay.ensure(id, t.from, t.inputHash)
         this.#db.save(row, false)
@@ -481,13 +538,16 @@ export class Queue {
       }
       field = result
       if (t.result !== null && !row.resultPublished) {
-        this.exchange.publish(result, json({ inputHash: t.inputHash, result: t.result }))
+        this.exchange.publish(result, json({ inputHash: t.inputHash, materialHash: t.materials?.materialHash, result: t.result }))
         row.resultPublished = true
         this.#db.save(row, false)
       }
       if (row.resultPublished || names.has(result)) {
-        const data = parse(this.exchange.read(result), ['inputHash', 'result'])
+        const data = parse(this.exchange.read(result), t.materials
+          ? ['inputHash', 'materialHash', 'result'] : ['inputHash', 'result'])
         requireState(data.inputHash === t.inputHash, '输入版本不符，结果未合并')
+        if (t.materials) requireState(t.materials.materialHash && t.materials.materialHash === data.materialHash,
+          '材料未就绪或版本不符，请先移出提前交付并重新核对')
         if (t.result === null) this.#finish(row, data.result, true)
         else requireState(data.result === t.result, '结果与已保存版本不一致，原件保持不变')
       }
@@ -560,11 +620,11 @@ export class Queue {
     }
   }
 
-  scan() {
+  scan(stopPublication?: string | true) {
     this.#issues.clear()
     let files: Set<string>
     try {
-      files = new Set(this.exchange.list())
+      files = new Set([...this.exchange.list(), ...this.exchange.listAssets()])
     } catch (e) {
       this.#issues.set('工作区', reason(e))
       this.#stopUnsafeDelivery()
@@ -584,20 +644,34 @@ export class Queue {
     // a descendant's delivery and receipt, even after a move or restart.
     const rows = this.#db.load().sort((a, b) => (a.task.context?.round ?? 1) - (b.task.context?.round ?? 1))
     const known = new Set(rows.map((r) => r.task.id))
+    const published = new Set(rows.flatMap(({ task }) => publishedNames(task)))
     for (const file of files) {
+      if ((file.endsWith('.bin') || /\.(actual|inputs)\.json$/.test(file)) && !published.has(file))
+        this.#issues.set(file, '清单或材料未获本单发布，请保留原件并移出')
       if (!this.#issues.has(file) && !known.has(file.split('.')[0]))
         this.#issues.set(file, '未找到对应任务，请核实文件名和原编号')
     }
-    for (const row of rows) this.#sync(row, files)
+    const publish = !this.#db.settings().paused && stopPublication !== true
+    for (const row of rows) {
+      this.#sync(row, files, publish && row.task.id !== stopPublication)
+      if (row.task.context) {
+        const prefix = row.task.id.toLowerCase() + '.'
+        const problem = [...this.#issues.keys()].find(file => file.toLowerCase().startsWith(prefix))
+        trackFiles(this.#db, row, problem, this.#now())
+      }
+    }
     this.#stopUnsafeDelivery()
   }
 
+  diagnostics() {
+    return this.#db.load().flatMap(({ task, diagnostics }) => diagnostics ? [{ id: task.id, log: diagnostics }] : [])
+  }
   board(listening: boolean): Board {
     const { paused, revision } = this.#db.settings()
     const problems = Array.from(this.#issues, ([file, reason]) => ({ file, reason }))
     const tasks = this.#db
       .load()
-      .map(({ task, stagedReceipt }) => {
+      .map(({ task, stagedReceipt, publishing }) => {
         // A restored workspace must never point an operator at the old copy.
         const prefix = join(this.exchange.folder, taskId(task.id))
         task.inputFile = prefix + '.input.json'
@@ -607,7 +681,9 @@ export class Queue {
           task.status === 'review' && !paused && listening &&
           !this.#blocked(task.id) && !this.#writeInProgress(task.id)
         )
-          task.prompt = assignment(task)
+          task.prompt = task.materials ? instructions(task) : assignment(task)
+        if ((task.context || task.materials) && this.#writeInProgress(task.id)) task.pendingWrite = true
+        publicMaterials(task, publishing)
         return task
       })
       .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -615,7 +691,18 @@ export class Queue {
   }
   command(value: unknown, listening: boolean) {
     const data = object(value)
-    this.scan()
+    try {
+      this.#apply(data, listening)
+    } catch (e) {
+      if (e instanceof Conflict || e instanceof Invalid)
+        recordRejected(this.#db, data, this.#now(), e)
+      throw e
+    }
+  }
+  #apply(data: Record<string, unknown>, listening: boolean) {
+    // Don't retry a previously interrupted publication just before pausing it.
+    const stopping = data.op === 'action' && ['hold', 'approval', 'cancel'].includes(String(data.action))
+    this.scan(data.op === 'pause' && data.paused ? true : stopping ? taskId(data.id) : undefined)
     if (data.op === 'scan') return
     let verified: string | void = undefined
     if (data.op === 'pause') {
@@ -623,6 +710,15 @@ export class Queue {
       requireState(data.revision === flags.revision, '工作区已更新，请核对后重试')
       if (typeof data.paused !== 'boolean') throw new Invalid('暂停设置错误')
       this.#db.setPause(data.paused)
+    } else if (data.op === 'pack') {
+      requireState(listening, '请先恢复监听')
+      const { op, id, materials, ...fields } = data
+      const draft = validateDraft(fields)
+      const key = taskId(id)
+      this.#add(key, draft, '通过本机工作台创建任务', draft.context, preparePack(key, materials, this.#now()))
+    } else if (data.op === 'supply' || data.op === 'material') {
+      requireState(listening, '请先恢复监听')
+      this.#materials(data)
     } else if (data.op === 'create' || data.op === 'create-linked') {
       // New clients explicitly use create-linked. A pre-upgrade service
       // would accept "create" and silently discard all association fields.

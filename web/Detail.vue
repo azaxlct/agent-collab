@@ -1,11 +1,25 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { ArrowLeft, ChevronDown, FileText, History, CirclePause, ListChecks } from '@lucide/vue'
-import { role, status, when } from './board'
-import type { Task, Action, Status } from '../shared/model.ts'
+import { elapsed, role, status, when } from './board'
+import { canComplete, canPrepare, hasReadActivity, type Attention } from '../shared/attention.ts'
+import type { Task, Action, MaterialCommand } from '../shared/model.ts'
+import Materials from './Materials.vue'
 
-const props = defineProps<{ task: Task; nextId?: string; paused: boolean; locked: boolean; blocked: boolean }>()
-defineEmits<{ act: [action: Action | 'create']; back: []; jump: [id: string] }>()
+const props = defineProps<{
+  task: Task
+  followup: Attention
+  now: number
+  nextId?: string
+  paused: boolean
+  locked: boolean
+  blocked: boolean
+}>()
+defineEmits<{
+  act: [action: Action | MaterialCommand['action'] | 'create', key?: string]
+  back: []
+  jump: [id: string]
+}>()
 
 const context = computed(() => props.task.context)
 const hasRound = computed(() => context.value && context.value.round < context.value.maxRounds && !props.nextId)
@@ -23,18 +37,8 @@ const progress = [
 const steps = computed(() => progress.map(step => ({ ...step, record: props.task.activity?.[step.key] })))
 const nextStep = computed(() => steps.value.find(step => !step.record))
 
-const help: Record<Status, string> = {
-  pending: '先确认专用会话空闲、没有草稿。遇到占用请暂停并留下原因。',
-  held: '确认阻塞已解除后继续。原任务号和进度会保留。',
-  review: '先核对原会话。确认尚未发送时，才可将下方指令另行交给接收方。发送情况不明时请勿重发。',
-  sent: '已记录发送。收到有效结果文件后会进入待签收，也可以手动回填结果。',
-  receipt: '核对下方结果和原始要求后再作决定。',
-  returned: '已退补，原结果保留。补件需另建下一轮。',
-  accepted: '结果已签收，交接结束。',
-  rejected: '结果已拒收，不会自动重派。',
-  cancelled: '任务已撤回，原记录已保留。',
-  expired: '已超过处理期限，保留记录供核对。'
-}
+const waiting = computed(() => props.followup.needed || ['sent', 'receipt'].includes(props.task.status))
+const ineligible = computed(() => props.locked || props.blocked || props.task.pendingWrite)
 </script>
 
 <template>
@@ -60,6 +64,13 @@ const help: Record<Status, string> = {
       <span>材料 {{ context.materialVersion }}</span>
     </p>
     <section class="next" :class="task.status">
+      <template v-if="waiting">
+        <p class="wait">
+          <strong>{{ followup.owner === 'operator' ? '本人处理' : '等待 ' + role[followup.owner] }}</strong>
+          <span>已等待 {{ elapsed(followup.since, now) }}</span>
+        </p>
+        <p class="note">最近确认 · {{ followup.last }}</p>
+      </template>
       <p v-if="task.reason" class="reason">{{ task.reason }}</p>
       <p v-if="task.previous && task.status === 'held'" class="note">
         当前进度为「{{ status[task.previous] }}」
@@ -69,13 +80,14 @@ const help: Record<Status, string> = {
           task.heldDecision.decision === 'accept' ? '签收' : '拒收'
         }}决定，继续时核对原件后生效。理由为「{{ task.heldDecision.reason }}」。
       </p>
-      <p v-if="blocked">相关文件存在异常，请核对原件并重新扫描。请勿继续投递。</p>
-      <p v-else-if="task.status === 'review' && (paused || locked || !task.prompt)">
+      <p v-if="followup.missing.length">待补齐或核对 · {{ followup.missing.join('、') }}</p>
+      <p v-if="task.status === 'review' && !task.pendingWrite && !blocked && (locked || !task.prompt)">
         投递暂不可用。若已发送，请保留记录，避免重复发送。
       </p>
-      <p v-else-if="nextId">下一轮已创建，可直接查看进度。</p>
-      <p v-else-if="!task.heldDecision">{{ help[task.status] }}</p>
-      <label v-if="!paused && !locked && !blocked && task.prompt && task.status === 'review'"
+      <p v-else-if="nextId && !blocked && !task.pendingWrite">下一轮已创建，可直接查看进度。</p>
+      <p v-else>{{ followup.next }}</p>
+      <p v-if="waiting" class="note">{{ followup.avoid }}</p>
+      <label v-if="!paused && !ineligible && task.prompt && task.status === 'review'"
         >取件指令
         <textarea readonly rows="5" :value="task.prompt" spellcheck="false"></textarea>
       </label>
@@ -83,7 +95,7 @@ const help: Record<Status, string> = {
         <button
           v-if="task.status === 'pending'"
           class="primary"
-          :disabled="locked || paused || blocked"
+          :disabled="ineligible || paused || !canPrepare(task)"
           @click="$emit('act', 'prepare')"
         >
           登记投递
@@ -91,7 +103,7 @@ const help: Record<Status, string> = {
         <button
           v-if="task.status === 'held'"
           class="primary"
-          :disabled="locked || paused || blocked"
+          :disabled="ineligible || paused"
           @click="$emit('act', 'resume')"
         >
           继续处理
@@ -106,15 +118,15 @@ const help: Record<Status, string> = {
         </button>
         <button
           v-if="task.status === 'sent' && nextStep"
-          :disabled="locked || paused || blocked"
+          :disabled="ineligible || paused"
           @click="$emit('act', nextStep.key)"
         >
           登记{{ nextStep.title }}
         </button>
         <button
           v-if="task.status === 'review' || task.status === 'sent'"
-          :class="{ primary: task.status === 'sent' }"
-          :disabled="locked || blocked"
+          :class="{ primary: task.status === 'sent' && canComplete(task) }"
+          :disabled="ineligible || !canComplete(task)"
           @click="$emit('act', 'complete')"
         >
           回填结果
@@ -135,26 +147,23 @@ const help: Record<Status, string> = {
           撤回任务
         </button>
         <button
-          v-if="(task.status === 'review' || task.status === 'sent') && !task.activity?.receive"
+          v-if="(task.status === 'review' || task.status === 'sent') && !task.activity?.receive && !hasReadActivity(task)"
           class="flat"
-          :disabled="locked || blocked"
+          :disabled="ineligible"
           @click="$emit('act', 'reset')"
         >
           核实未发
         </button>
         <template v-if="task.status === 'receipt'">
-          <p v-if="task.receiptDelivery">
-            已登记请发起方复核。先查原会话与同号签收文件，避免重复发送或重复签收。
-          </p>
-          <button class="primary" :disabled="locked || blocked" @click="$emit('act', 'accept')">
+          <button class="primary" :disabled="ineligible" @click="$emit('act', 'accept')">
             签收结果
           </button>
           <button
             v-if="hasRound && !task.receiptDelivery"
-            :disabled="locked || paused || blocked"
+            :disabled="ineligible || paused"
             @click="$emit('act', 'request-supplement')"
           >退补</button>
-          <button :disabled="locked || blocked" @click="$emit('act', 'reject')">拒收结果</button>
+          <button :disabled="ineligible" @click="$emit('act', 'reject')">拒收结果</button>
         </template>
       </div>
       <div v-if="context && (context.parentId || nextId || canExtend)" class="buttons">
@@ -163,13 +172,20 @@ const help: Record<Status, string> = {
         <button
           v-else-if="canExtend"
           class="primary"
-          :disabled="locked || paused || blocked"
+          :disabled="ineligible || paused"
           @click="$emit('act', 'create')"
         >{{ task.status === 'returned' ? '新建补件单' : '新建复核单' }}</button>
       </div>
     </section>
+    <Materials
+      v-if="task.materials"
+      :task="task"
+      :materials="task.materials"
+      :locked="ineligible || paused"
+      @act="(action, key) => $emit('act', action, key)"
+    />
     <section v-if="task.result !== null">
-      <h3>交付结果</h3>
+      <h3>{{ task.materials?.independent ? '复核报告' : '交付结果' }}</h3>
       <pre>{{ task.result }}</pre>
     </section>
     <section>

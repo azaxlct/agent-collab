@@ -56,12 +56,22 @@ function candidates(board: Board, seconds: number, book: RecordBook, now: number
     items.push({ key: 'workspace', kind: 'blocked', source: 'workspace', due: book.issueSince + delay })
   } else delete book.issueSince
   for (const task of board.tasks) {
-    if (!['held', 'review', 'sent', 'receipt'].includes(task.status)) continue
+    const m = task.materials
+    const missing = m?.files.some(f => ['missing', 'collected', 'unreadable'].includes(f.state))
+    if (m?.independent && m.expected && !m.released && ['sent', 'held'].includes(task.status)) {
+      // A hold or a repair changes the task version without asking for a
+      // second release. Keep the same reminder across restarts and pauses.
+      items.push({ key: task.id + ':release:' + m.expected.at, kind: 'review', source: 'workspace',
+        due: task.status === 'held' || board.paused ? Infinity : now })
+      if (task.status === 'sent') continue
+    }
+    if (!['held', 'review', 'sent', 'receipt'].includes(task.status) &&
+      !(task.status === 'pending' && missing)) continue
     const hold = task.status === 'held' ? task.holdInfo : undefined
     const key = [task.id, task.status, hold?.version ?? task.version].join(':')
     // Until a request is actually sent, the other party has nothing to act on.
     let source: Source = 'workspace'
-    if (task.status === 'sent') source = task.to
+    if (task.status === 'sent' && !missing) source = task.to
     if (task.status === 'receipt' && task.receiptDelivery === 'sent') source = task.from
     items.push({
       key, source: hold?.approval ?? source, kind: hold?.approval ? 'review' : 'blocked',

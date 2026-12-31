@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
 import { X, AlertCircle, ArrowRight } from '@lucide/vue'
-import type { Action, Board, Command, Role, Task, TaskContext } from '../shared/model.ts'
+import type { Action, Board, Command, MaterialCommand, Role, Task, TaskContext } from '../shared/model.ts'
 import { hasFileProblem, role } from './board'
 
 const props = defineProps<{
@@ -13,7 +13,7 @@ const props = defineProps<{
   stopService: (target: string) => Promise<void>
 }>()
 const emit = defineEmits<{ changed: [id: string]; reconnect: [] }>()
-export type Modal = Action | 'create' | 'pause' | 'folder' | 'problems' | 'stop'
+export type Modal = Action | MaterialCommand['action'] | 'create' | 'pause' | 'folder' | 'problems' | 'stop'
 
 const dialog = ref<HTMLDialogElement>()
 const mode = ref<Modal>('create')
@@ -27,6 +27,10 @@ const title = ref('')
 const body = ref('')
 const error = ref('')
 const text = ref('')
+const basis = ref('')
+const key = ref('')
+const material = computed(() => target.value?.materials?.files.find(f => f.key === key.value))
+const materialAction = computed(() => ['read', 'unreadable', 'expect', 'release'].includes(mode.value))
 const linked = ref(false)
 const context = ref<TaskContext>()
 const references = {
@@ -51,6 +55,10 @@ const labels: Record<Modal, [string, string, string?]> = {
   receive: ['登记收件', '确认收件', '请先核实接收方已读到本单内容。确认后不能再按未发送退回。'],
   claim: ['登记认领', '确认认领', '请先核实接收方已明确认领本单。'],
   begin: ['登记开始处理', '确认开始处理', '请先核实接收方已开始处理本单。'],
+  read: ['登记验读', '核对摘要', '请填写接收方实际读取文件后计算的 SHA-256，使用 64 位小写十六进制。'],
+  unreadable: ['登记无法读取', '确认登记', '说明接收方遇到的问题。修复后仍可按原编号核对实读摘要。'],
+  expect: ['锁定独立预期', '确认锁定', '请核对接收方独立提交的预期和推导依据。锁定后不可改写，仍须另行批准开放实际材料。'],
+  release: ['批准开放实际材料', '确认开放', '请先核对独立预期和授权范围。确认后实际材料将进入共享目录，已公开的内容无法收回。'],
   'request-supplement': ['退补结果', '确认退补', '本轮将保留原结果和退补原因。下一轮补件须另行创建，不会自动投递。'],
   reset: [
     '核实未发',
@@ -70,6 +78,8 @@ const detail = computed(() => {
     return ['恢复投递', '确认恢复', '解除全局暂停后仍需逐条确认。单独暂停的任务会继续保留。']
   if (mode.value === 'create' && target.value)
     return target.value.status === 'returned' ? ['新建补件单', '创建补件单'] : ['新建复核单', '创建复核单']
+  if (mode.value === 'complete' && target.value?.materials?.independent)
+    return ['回填复核报告', '提交报告', '记录接收方对照已锁定预期与实际材料的报告，保留差异、缺件和未验项。']
   return labels[mode.value]
 })
 const stale = computed(() => {
@@ -80,12 +90,15 @@ const stale = computed(() => {
   const current = props.board.tasks.find((t) => t.id === original.id)
   if (current?.version !== original.version || current.inputHash !== original.inputHash ||
       current.resultHash !== original.resultHash) return true
+  if (current.pendingWrite && !['hold', 'cancel', 'sent'].includes(mode.value)) return true
   if (mode.value === 'create' && props.board.tasks.some((t) => t.context?.parentId === original.id)) return true
   return (props.board.paused || !props.board.listening || hasFileProblem(props.board, original.id)) &&
-    (recording.value || ['prepare', 'sent', 'resume', 'create', 'request-supplement'].includes(mode.value))
+    (materialAction.value || recording.value || ['prepare', 'sent', 'resume', 'create', 'request-supplement'].includes(mode.value))
 })
 const textLabel = computed(() => {
   if (recording.value) return '登记依据'
+  if (mode.value === 'unreadable') return '无法读取的原因'
+  if (mode.value === 'release') return '授权依据'
   if (mode.value === 'request-supplement') return '缺少的内容和补件要求'
   if (mode.value === 'complete') return '结果正文'
   if (['hold', 'accept', 'reject', 'reset'].includes(mode.value)) return '原因'
@@ -97,11 +110,13 @@ const ready = computed(
     !unavailable.value &&
     !stale.value &&
     (!textLabel.value || !!text.value.trim()) &&
+    (mode.value !== 'read' || !!text.value.trim()) &&
+    (mode.value !== 'expect' || (!!text.value.trim() && !!basis.value.trim())) &&
     (mode.value !== 'create' || (!!title.value.trim() && !!body.value.trim()))
 )
 const info = computed(() => ['folder', 'problems'].includes(mode.value))
 
-async function show(which: Modal, task?: Task) {
+async function show(which: Modal, task?: Task, fileKey?: string) {
   if (dialog.value?.open || props.saving) return
   if (which === 'create' && task && (!task.context || !task.resultHash)) return
   mode.value = which
@@ -109,7 +124,8 @@ async function show(which: Modal, task?: Task) {
   atRevision.value = props.board.revision
   pauseTarget.value = !props.board.paused
   stopTarget.value = props.stopInstance
-  text.value = error.value = ''
+  text.value = basis.value = error.value = ''
+  key.value = fileKey ?? ''
   if (which === 'create') {
     taskId.value = 'T-' + crypto.randomUUID()
     title.value = body.value = ''
@@ -156,13 +172,20 @@ async function submit() {
   } else if (mode.value === 'pause') {
     cmd = { op: 'pause', revision: atRevision.value, paused: pauseTarget.value }
   } else if (target.value && mode.value !== 'folder' && mode.value !== 'problems') {
-    cmd = {
-      op: 'action',
-      id: target.value.id,
-      version: target.value.version,
-      action: mode.value,
-      ...(recording.value && { actor: target.value.to }),
-      ...(textLabel.value && { text: text.value })
+    const { id, version, to: actor } = target.value
+    const action = mode.value
+    if (action === 'read' || action === 'unreadable') {
+      cmd = { op: 'material', id, version, action, actor, key: key.value, text: text.value }
+    } else if (action === 'expect') {
+      cmd = { op: 'material', id, version, action, actor, expectation: text.value, basis: basis.value }
+    } else if (action === 'release') {
+      cmd = { op: 'material', id, version, action, text: text.value }
+    } else {
+      cmd = {
+        op: 'action', id, version, action,
+        ...(recording.value && { actor }),
+        ...(textLabel.value && { text: text.value })
+      }
     }
   } else return
   error.value = ''
@@ -276,8 +299,29 @@ async function submit() {
               target.heldDecision.decision === 'accept' ? '签收' : '拒收'
             }}，任务随即结束。理由为「{{ target.heldDecision.reason }}」。
           </p>
-          <p v-else>{{ detail[2] }}</p>
-          <p v-if="target && recording">接收方 · {{ role[target.to] }}</p>
+          <p v-else id="action-guide">{{ detail[2] }}</p>
+          <p v-if="target && (recording || materialAction)">接收方 · {{ role[target.to] }} · {{ target.id }}</p>
+          <p v-if="material">材料 {{ material.key }} · {{ material.version }}<br />{{ material.file }}</p>
+          <label v-if="mode === 'read'" for="read-hash">
+            实读 SHA-256
+            <input id="read-hash" v-model="text" name="sha256" required autofocus
+              pattern="[a-f0-9]{64}" aria-describedby="action-guide" autocomplete="off"
+              autocapitalize="none" autocorrect="off" spellcheck="false" />
+          </label>
+          <template v-if="mode === 'expect'">
+            <label for="expectation">独立预期
+              <textarea id="expectation" v-model="text" name="expectation" required autofocus
+                aria-describedby="action-guide" rows="3" maxlength="4000"></textarea>
+            </label>
+            <label for="basis">推导依据
+              <textarea id="basis" v-model="basis" name="basis" required rows="4" maxlength="4000"></textarea>
+            </label>
+          </template>
+          <details v-if="mode === 'release' && target?.materials?.expected" open>
+            <summary>已锁定的独立预期</summary>
+            <p class="reason">{{ target.materials.expected.expectation }}</p>
+            <p class="reason note">{{ target.materials.expected.basis }}</p>
+          </details>
           <label v-if="textLabel" for="action-text"
             >{{ textLabel }}
             <textarea
@@ -309,7 +353,7 @@ async function submit() {
           v-if="!info"
           type="submit"
           class="primary"
-          :class="{ danger: ['cancel', 'reject', 'reset', 'stop', 'request-supplement'].includes(mode) }"
+          :class="{ danger: ['cancel', 'reject', 'reset', 'stop', 'request-supplement', 'release'].includes(mode) }"
           :disabled="!ready"
         >
           {{ saving ? (mode === 'stop' ? '停止中…' : '保存中…') : detail[1] }}

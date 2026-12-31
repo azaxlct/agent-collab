@@ -2,7 +2,7 @@
 
 [首次安装](../README.md#start) · [外部调用](#control) · [双端自检](#clients) · [Bark 提醒](#bark) · [工作区](#workspace) · [查进度](#status) · [恢复原单](#return) · [建单及文件协议](#files) · [后台投递](#assist) · [委托签收](#receipt) · [异常与备份](#faults)
 
-[关联原单](#linked) · [登记进度](#progress) · [只读查询与导出](#export) · [退补和下一轮](#rounds)
+[需要我处理](#inbox) · [关联原单](#linked) · [多文件交接](#materials) · [独立复核](#independent) · [登记进度](#progress) · [只读查询与导出](#export) · [按原单追溯](#trace) · [退补和下一轮](#rounds)
 
 <a id="control"></a>
 
@@ -32,7 +32,7 @@ node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" stop
 | `run` | 自检后前台运行。成功时显示地址与目录，可在管理页停止、按 `Ctrl+C` 或从其他终端 `stop`。已有服务时拒绝再开 |
 | `status` | 查询实例，不扫描目录。未运行时返回 `{"ok":true,"running":false}`。运行中还要核对 `paused`、`issues` 与单条状态 |
 | `stop` | 关闭本工作区的网页接口、事件流、文件监听和数据库，已停止时可重复执行。不会关闭 Dot 或 Muse，不删除任务或解除暂停 |
-| `assist` | 先核对工作区，再连接实际端口。[建单](#files)、[查询](#status)、[分步交接](#assist)各用独立命令。输出为任务摘要或操作结果，按 `status`、`version` 和 `next` 判断，不沿用启停命令的响应结构 |
+| `assist` | `schema` 可离线运行。其他命令先核对工作区，再连接实际端口。[建单](#files)、[查询](#status)、[分步交接](#assist)各用独立命令。按 `status`、`version` 和 `next` 判断操作结果 |
 
 **管理页。** `start`、`run` 和双击启动脚本在新服务就绪后，请系统默认浏览器打开一次实际监听地址。自检失败、单独执行 `doctor` 或复用服务时不打开。macOS 会请求在后台打开，浏览器仍可能切换标签。外部程序需要静默运行时加 `--no-open`，或设置环境变量 `COLLAB_OPEN=0`。打开失败时服务仍会运行，`start` 在 JSON 中返回 `browserWarning`，`run` 在终端提示。按 `url` 手动打开即可，无需重启。
 
@@ -120,11 +120,13 @@ node bin/agent-collab.mjs status
 | 指定任务确实需要本人审核 | 登记来源后暂停原单，立即请求提醒。已暂停的任务可补记来源，原原因与交付仍保留 |
 | Codex 提供独立的 `PermissionRequest` 事件 | 配置下方钩子后立即提醒。事件没有可靠的工作台编号，不自行关联、更改任务或处理授权 |
 | 已暂停 `held`，原因不明或有占用 | 从该次暂停起算。迟到结果和暂存决定不会重新计时 |
+| 独立预期已锁定，等待本人开放实际材料 | 立即向 `workspace` 请求一次审核提醒。单条或全局暂停时暂缓开放提醒。按原单和锁定时间去重，恢复或重启不会重发已记录的开放提醒 |
+| 已公开材料缺件、已采集未交付或无法读取 | `pending` 或 `sent` 阶段从最近进展起计时，超过阈值向 `workspace` 提示阻塞。未开放文件不参与判断 |
 | 已登记 `review`、等待结果 `sent`、待签收 `receipt` | 从当前步骤最后一次记录起算。超过阈值按可能阻塞处理。长时间正常处理也可能触发，收到提醒后先核对 |
 | 工作区文件异常或监听中断 | 从连续异常首次被工作台发现起算，恢复后再出现重新计时 |
 | 仅排队 `pending`、已退补、已归档或过期 | 不按任务等待时长催办。全局暂停时不催办一般等待，明确审批和工作区异常仍提醒 |
 
-**先确定谁在等谁。** 普通的 `review` 是投递登记，`receipt` 表示结果待签收。两者都不代表本人必须批准。等待结果的 `sent` 超时指向接收方。待签收时，只有 `receiptDelivery=sent` 才表示复核请求已发给原发起方，其他情况统一提示工作台。提醒来源表示当前等待环节，不能据此认定对方故障。
+**先确定谁在等谁。** 普通的 `review` 是投递登记，`receipt` 表示结果待签收。两者都不代表本人必须批准。`sent` 除上述材料等待外，超时提示接收方。待签收时，只有 `receiptDelivery=sent` 才表示复核请求已发给原发起方，其他情况统一提示工作台。提醒来源表示当前等待环节，不能据此认定对方故障。
 
 **需要本人决定时先留单。** 工作台不会读取聊天内容或识别屏幕弹窗。单纯超时只提醒，不会改写任务状态。操作者发现需本人决定的情况时，在[核对当前版本](#status)后执行下面的命令。以下编号、版本和来源仅作格式示例。
 
@@ -202,6 +204,16 @@ node bin/agent-collab.mjs assist approval note-01 3 muse
 - `node bin/agent-collab.mjs assist watch` 只读订阅。先输出当前摘要，之后收到本机刷新事件才更新。按 `Ctrl+C` 只结束观察。无输出可能只是空闲，断线也不会替你暂停任务或重发。多次变化可能合并，历史以原单「操作记录」为准。
 - 核实 `listening`、全局 `paused` 和异常数 `issues`。定位 `tasks` 中的原编号 `id`，使用该单最新的 `version`。`watch` 的 `revision` 是全工作区的修订号，不能代替 `version`。摘要不显示正文、路径、暂停理由和内容摘要，详见工作台「编号与文件」及「操作记录」。
 
+<a id="inbox"></a>
+
+### 需要我处理
+
+在管理页点「需要我处理」，或运行 `node bin/agent-collab.mjs assist inbox`。命令只读当前快照，`tasks` 按等待起点从早到晚排列。先看工作区异常，再按任务编号查看详情。
+
+- `attention.owner` 为当前要操作的一方，`operator` 表示本人或授权操作者。`last`、`next`、`avoid` 分别说明最后确认的动作、继续条件和禁止重做的操作。`missing` 仅列已公开的缺件或不可读文件编号。核实暂停原因用 `assist show 编号 --notes`。
+- `waitingMs` 为本次查询时间 `at` 减 `attention.since`，从暂停起点或最近进展计时。待处理、异常、暂停、待授权等可直接进入列表。正常等待交付或等发起方签收满一小时也会列出。这个阈值与 [Bark 阻塞提醒](#bark)独立。
+- 查看列表不会授权、提交或重新派发。断线、休眠或停机后，按[原单恢复](#return)核对。已经发送、登记验读或发出签收请求的步骤不重做。
+
 <a id="export"></a>
 
 ### 只读查询与导出
@@ -223,7 +235,50 @@ node bin/agent-collab.mjs assist export round-01 --format markdown
 | `history` | 在单据上增加按时间顺序登记的 `history`。每项记录时间、版本、动作及已知角色或审核来源。旧记录无法确定的动作标为 `unknown`，无法逐项核对的版本为 `null`。JSON 时间为 Unix 毫秒 |
 | `export` | 默认与 `history` 相同。选择 `markdown` 时输出使用 UTC 时间的记录草稿。均写入标准输出，由调用方决定是否保存，不向外部系统回写 |
 
-默认输出保留编号、材料版本和摘要，省略标题、正文、结果原文、文件路径、取件指令和自由文本。`show`、`history`、`export` 可以加 `--notes` 读取登记依据、原因等备注。备注可能包含原文或本机路径，分享前核对并脱敏。导出只记录本机观察和决定，不能证明对方身份或独立完成了哪些工作。
+默认输出保留编号、版本和摘要，省略标题、正文、结果原文、文件内容和路径、取件指令及自由文本。`materials.files` 只列已开放材料，验读相符后才显示该文件的 `sha256` 和 `read`。材料单还需检查 `pendingWrite`，有在途写入时不要继续。
+
+`show`、`history`、`export` 加 `--notes` 可查看登记依据、暂停原因、独立预期和推导依据、开放理由等。备注可能包含原文或本机路径，分享前核对并脱敏。导出只记录本机观察和决定，不能证明对方身份或独立完成了哪些工作。
+
+<a id="trace"></a>
+
+### 按原单追溯一次尝试
+
+指定项目、外部原单和尝试号，使用与服务同版的 CLI。三个标识都要与首轮登记值完全一致。缺少尝试号时先用普通 `find` 列出候选，不能以最新一轮推定是哪次尝试。无关联的旧单仍按本机编号查 `history`。
+
+```sh
+node bin/agent-collab.mjs assist find --project-id p1 --external-id ref-101 --attempt-id try_1 --trace
+```
+
+1. 先看 `current`。它指向本次尝试的最后一轮，`null` 表示没找到匹配的关联单。`status` 是当前状态，`phase` 在暂停时保留处理步骤。`last`、`missing`、`next`、`avoid` 说明最后确认的进展、缺件、下一步及不可重复的操作。`owner` 指下一步需要谁操作，不能据此归责。
+2. `blocker` 是当前观察到的主要阻塞，`blockedSince` 和 `blockedMs` 是已知起点及到查询时的毫秒数。`waitingMs` 可以是正常等待，不能当作故障时长。工作区不可用、全局暂停或临时文件在写而起点未知时，时长为 `null`。没有阻塞记录也不能证明对方正在执行。
+3. `matches` 按轮次排列。按 `context.materialVersion`、`materials.files[].version`、摘要和 `history` 对照每轮使用的版本。`holds` 分段列出暂停起点、环节、审核来源、结束时间、时长与恢复结果。暂停后才补记审核时，`approvalAt` 单列审核登记时间，`durationMs` 仍为整次暂停时长。`resume` 只表示解除暂停。退补单的 `supplement.durationMs` 从退补登记算到本次查询或下一轮建单，`round-created` 只表示已建下一单，是否交付或签收另看后续记录。
+4. 每轮 `diagnostics` 记录服务实际观察到的重试、拒绝和文件异常。同版本、同动作、同原因、同文件的连续拒绝合并，`repeats` 为首次之后的次数。每单最多保留 100 条，截断时 `diagnosticsTruncated=true`。旧记录、调用端本地拒绝或未抵达服务的请求可能没有诊断。`not-confirmed` 表示拒绝原因未细分。
+
+| 记录 | 下一步 |
+| --- | --- |
+| `stale-version`、`version-mismatch`、`slot-mismatch` | 分别核对任务的当前版本、缺件的约定版本、来源与阶段。补交是否成功看 `history` 中 `action=supply` 事件的 `keys` |
+| `digest-mismatch`、`incomplete-phase` | 分别检查实读字节、阶段清单。保留原件，未通过验读不能提交报告 |
+| `same-request`、`same-round`、`already-recorded`、`already-delivered` | 按原编号核实既有进度。相同请求重试可返回原单，重复轮次、重复登记和覆盖原件不会变成新进度 |
+| `publication-interrupted`、`asset-conflict`、`result-conflict`、`receipt-conflict` | 查对应文件编号与原件。`unresolved` 表示尚未完成核对，`verified` 表示后续扫描核实一致。`superseded` 表示先观察到另一异常，前一个恢复时间未知 |
+
+查询仅取当前快照，不扫描、恢复、重发或触发提醒。默认不含自由文本、文件路径、正文和未开放实际材料。编号与版本属于可见元数据，不要编码答案或凭据。已获准核对退补理由和审核依据时，在同一命令后加 `--notes`，结果只供私下核对。`revision` 反映业务变更，单独增加一条诊断不会改变它。
+
+<a id="handoff"></a>
+
+### 从既有报告准备交接草稿
+
+相邻的 `yakusokux-qa` 可沿用 `collab/README.md` 和 `v2/README.md` 的交接约定。从 QA 根目录核实同一次尝试后，将示例编号换成实际登记值。自定义工作区按[调用说明](#control)沿用原配置。
+
+```sh
+node ../agent-collab/bin/agent-collab.mjs assist find --project-id yakusokux-qa --external-id sample-1 --attempt-id trial1 --trace
+node ../agent-collab/bin/agent-collab.mjs assist schema pack
+```
+
+- **先复用原单。** 从完整 JSON 报告的 `reference.meta.taskId`、`reference.meta.runId` 取原单号与尝试号，与原单及同次投影核实后分别用作 `externalId`、`attemptId`。已有单先处理 `current` 的提示，不能用尝试号推算轮次或自动新建下一轮。
+- **只取必要字段。** `observe`、`business` 的 `--handoff` 文本含判定，最多列 16 个待核子项。用 `#/results/…` 回到同次完整报告定位，其余项也要查报告。`reference.sha256` 用于核对投影原字节，`reference.meta.sourceSha256` 标明其来源。两者都不能代替实际交付文件的摘要或上轮结果摘要。
+- **先准备，后决定。** 建议由 QA 侧从核实后的结构化字段生成未提交草稿，复用原单已有的方向和轮次约束。只将已脱敏、无结论且获准提供的事实放入 `input`。含判定的摘要和完整报告仅可作为获准的 `actual` 材料，标题、文件键、版本及正文均不得透露答案。每份文件单独计算交付字节的摘要。缺少无答案输入、尝试不匹配或范围不明时停在草稿。
+
+上面两条命令只查证和输出格式。工作台不解析 QA 报告、不自动生成或投递草稿。草稿通过 Schema 检查后仍需核实材料、授权和[独立复核条件](#independent)。签收只确认本轮交付，QA 业务结论仍由原流程判定。
 
 <a id="return"></a>
 
@@ -237,7 +292,7 @@ node bin/agent-collab.mjs assist export round-01 --format markdown
 | --- | --- |
 | 待核对 `review` | 已登记意图。查原消息，确已发出才点「确认已发送」。明确从未发出时，点「核实未发」写依据。拿不准就暂停，禁止重发 |
 | 已暂停 `held` | `previous` 是当前可恢复阶段，可能已因迟到结果变为 `receipt`。若在签收请求点击前中断，先查[原稿恢复](#receipt-draft)。其他情况核对原因后点「继续处理」。若 `hasDecision=true`，先看暂存决定和理由，继续时重新核对原件，决定可能直接生效 |
-| 等待结果 `sent` | 先查原交付和异常。可[登记收件、认领和开始处理](#progress)，或「回填结果」保留会话交付原文。未登记收件且有确证误记已发时才「核实未发」。若已发但对方明确没执行，见[特例](#unstarted) |
+| 等待结果 `sent` | 先查原交付和异常。可[登记进度](#progress)。材料单先按[阶段](#independent)验读，符合交付条件后才可回填结果。只有确证误记已发、无收件或材料读取记录时才「核实未发」。若已发但对方明确没执行，见[特例](#unstarted) |
 | 待签收 `receipt` | 本人核实后签收或拒收，或按[原发起方复核](#receipt)处理。已有 `receiptDelivery` 时先查会话和回执，禁止重复请求 |
 | 待处理 `pending` | 核对历史和范围后选择人工或受监督投递。不再需要且从未发出的任务可撤回 |
 | 已退补 `returned` | 本轮结束，保留结果和缺件说明。核对是否已有下一单，需要时[另建补件单](#rounds)，不再签收本轮 |
@@ -250,7 +305,7 @@ node bin/agent-collab.mjs assist export round-01 --format markdown
 
 ## 从其他项目投件
 
-**建单只选一种方式。** 页面「新建任务」自动分配 `T-…` 编号。固定编号可用下列命令，或直接发布表中第一行的文件。
+**建单只选一种方式。** 页面「新建任务」自动分配 `T-…` 编号。固定编号可用下列命令，或直接发布表中第一行的文件。带文件的任务从[材料清单](#materials)建单。
 
 **命令行建单。** 把下方文件协议中的第一个 JSON 对象保存为共享区外的 `request.json`，再从文件所在目录调用。路径相对于发起命令的目录。示例假设从工作台根目录操作，文件需为 UTF-8 独立普通文件。
 
@@ -270,7 +325,7 @@ node bin/agent-collab.mjs assist list
 | `编号.result.json` | 接收方，或在页面回填后由工作台写 | 输入摘要和结果核对通过后，等待独立决定 |
 | `编号.receipt.json` | 发起方，或人在页面决定后由工作台写 | 对应结果版本的接受或拒绝。核对决定、理由及工作台最终状态 |
 
-直接投件的 `.task.json` 仅接受 `from`、`title`、`body`，调用方自行保留与外部编号的关系。要按外部编号查询或继续下一轮，请从首轮用下方关联建单。把授权、脱敏材料、具体问题、交付格式和停止条件写入 `body`。取件指令只允许读取指定的输入文件。其他目录、附件和访问权限不会随单转移。资料过大或无法脱敏时保留待办。
+直接投件的 `.task.json` 仅接受 `from`、`title`、`body`，调用方自行保留与外部编号的关系。要按外部编号查询或继续下一轮，请从首轮用下方关联建单。把授权、脱敏内容、具体问题、交付格式和停止条件写入 `body`。正文提到的路径不提供额外读取权限。资料超限或无法脱敏时保留待办。
 
 <a id="linked"></a>
 
@@ -320,15 +375,119 @@ node bin/agent-collab.mjs assist list
 **摘要规则。** 取下式中对象按所列字段顺序执行 JavaScript `JSON.stringify` 后的 UTF-8 字节，计算 SHA-256 的小写十六进制值。标题去除首尾空白，正文和结果保留原文。可直接采用管理页显示值。摘要不能代替独立验算和身份确认。
 
 ```js
-const input = context === undefined ? { id, from, to, title, body } : { id, from, to, title, body, context }
-const output = { id, inputHash, result }
+const input = { id, from, to, title, body, context, packageId }
+const output = { id, inputHash, materialHash, result }
 ```
 
-有 `context` 时按工作台写入的顺序取值，即 `projectId, externalId, attemptId, materialVersion, round, maxRounds`，续单再依次追加 `parentId, parentResultHash, kind`。无关联时省略整个字段，旧单摘要不变。
+缺少的可选字段取 `undefined`，序列化时省略。`context` 按 `projectId, externalId, attemptId, materialVersion, round, maxRounds` 排列，续单再依次追加 `parentId, parentResultHash, kind`。只有材料单含工作台生成的 `packageId` 和[材料摘要](#independent) `materialHash`。旧单摘要不变。
 
-**写入规则。** 每个文件最多 128 KiB。标题单行最多 100、正文或结果最多 16000、理由最多 500 个 UTF-16 码元。文本不能全空、含 NUL 或非法 Unicode。投件可先写同目录 `编号.task.part`，结果使用 `编号.result.part`，签收使用 `编号.receipt.part`。完成后无覆盖发布。碰到同名文件先比对，不能覆盖旧结果。工作台只从约定的 JSON 文件收件，拒绝符号链接、硬链接、越序决定和错误版本。普通 JSON 文件不提供跨账号隔离。
+**写入规则。** 每份协议 JSON 最多 128 KiB。标题单行最多 100、正文或结果最多 16000、理由最多 500 个 UTF-16 码元。文本不能全空、含 NUL 或非法 Unicode。投件可先写同目录 `编号.task.part`，结果使用 `编号.result.part`，签收使用 `编号.receipt.part`。完成后无覆盖发布。碰到同名文件先比对，不能覆盖旧结果。工作台只从约定的 JSON 文件收件，拒绝符号链接、硬链接、越序决定和错误版本。普通 JSON 文件不提供跨账号隔离。
 
 **在途写入。** 同号的 `.result.part` 和 `.receipt.part`都提示可能有人正在写。工作台不读取其内容。`.task.part` 仅用于准备新任务，不会锁住已有任务。登记前或受监督的两次核对之间发现这些文件，暂停该单。期间观察到该单或工作区文件异常，也会作废原许可。移走错件或重新启动不会解除暂停。手工登记后发现临时件时，工作台会收起取件指令。写入期间无法继续、重置、回填或手工签收，已发出的消息仍能登记已发。正式结果和签收文件照常按原号核对，单项暂停仍有效。
+
+<a id="materials"></a>
+
+## v0.4　多文件交接与同版补交
+
+**先划定范围。** 使用与服务相同版本的 CLI。`assist schema` 无需启动服务，输出建单文件的 JSON Schema，兼容纯文本和材料单。指定 `pack`、`supply`、`expect` 可分别取材料建单、缺件补交、独立预期的格式。跨字段关系、文件和当前状态在运行时另行核对。
+
+```sh
+node bin/agent-collab.mjs assist schema
+node bin/agent-collab.mjs assist schema pack
+node bin/agent-collab.mjs assist schema supply
+node bin/agent-collab.mjs assist schema expect
+```
+
+**准备请求。** 例中 `../sample` 是独立练习目录，`source` 子目录只放获准交接的文件。把下面对象存为 `../sample/request.json`。示例的 `source/input.txt` 和 `source/actual.txt` 分别只含 UTF-8 文本 `abc` 和 `3`，无 BOM 和末尾换行。替换文件时按原始字节重算 SHA-256。需要关联时另加 [context](#linked)。
+
+```json
+{
+  "from": "dot",
+  "title": "独立核对字符数",
+  "body": "先独立计算输入文本的字符数，说明依据。获得开放许可后再与实际材料逐项比较。",
+  "materials": {
+    "independent": true,
+    "files": [
+      {
+        "key": "A", "phase": "input", "version": "v1", "source": "dot", "path": "input.txt",
+        "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      },
+      {
+        "key": "B", "phase": "actual", "version": "v1", "source": "dot", "path": "actual.txt",
+        "sha256": "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce"
+      }
+    ]
+  }
+}
+```
+
+- 每单 1–16 份，每份最多 8 MiB，合计最多 16 MiB，包含暂未开放的实际材料和后续补交。`key` 为 1–32 位 ASCII 字母、数字、短横线或下划线，首位为字母或数字，不得仅靠大小写区分。`source` 为声明的来源 `dot` 或 `muse`。文件 `version` 是本份材料的版本标识，格式同 [materialVersion](#linked)。命令中的任务 `version` 则是每次操作后变化的整数。
+- 普通文件交接设 `independent=false`，只列 `input`。独立复核设 `true`，至少各列一份 `input` 和 `actual`。确认输入、标题、正文和编号没有泄露答案。同一清单中禁止两个阶段使用同一来源路径，另存副本及跨批次的内容需本人核对。
+- `--root` 只授权读取该目录内清单逐项列出的文件。使用 `/` 分隔相对路径，禁止绝对路径、`..`、链接、设备名或通配符。目录不能与实际共享区和 `private` 重叠，建单、补交和预期 JSON 也要放在这两处以外。原始路径不随材料上传。只向对方开放约定的共享文件，勿共享源目录、管理接口或私有账本。
+
+```sh
+node bin/agent-collab.mjs assist create pack-01 ../sample/request.json --root ../sample/source
+node bin/agent-collab.mjs assist show pack-01
+```
+
+工作台先保存原件，已开放的文件以 `编号.asset-文件键.bin` 发布。同阶段文件全部到齐才生成 `编号.inputs.json` 或 `编号.actual.json`。先核对 `issues`、`materials.files` 和清单摘要，输入齐全后才可[登记投递](#assist)。建单和补交都不会发送消息。重试建单必须使用同一编号和原始请求，不能用补齐后的清单覆盖首版。
+
+### 区分缺件、损坏和无法读取
+
+**缺件未交付。** 建单时可用 `"state":"missing"`（尚未采集）或 `"state":"collected"`（已采集未交付）替换单项的 `path` 和 `sha256`，保留编号、阶段、版本和来源。只有已公开的这些缺件能用 `supply` 原单补交，任务须为 `pending` 或 `sent`。实际材料须先[获准开放](#independent)。例如首轮将 B 声明为缺件时，开放后保存以下 `../sample/supply.json`，用最新任务版本替换示例的 `6`。
+
+```json
+{
+  "files": [{
+    "key": "B", "phase": "actual", "version": "v1", "source": "dot", "path": "actual.txt",
+    "sha256": "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce"
+  }]
+}
+```
+
+```sh
+node bin/agent-collab.mjs assist supply pack-01 6 ../sample/supply.json --root ../sample/source
+```
+
+**发布中断。** 每份文件核对成功即单独记账。重启时，未暂停且仍有效的任务只续办未完成的发布。已确认的文件只校验，不重新创建。部分文件到达时先看阶段清单，清单不齐不得验读。暂停期间不继续发布，获准恢复后再核对。已撤回或过期的任务不会续发。
+
+**已发布文件丢失。** 查明原因，保留冲突件。已授权恢复且确认文件缺失时，用 `node bin/agent-collab.mjs assist restore-file pack-01 7 B` 按当前版本从本机账本恢复已开放的 B 或其缺失的阶段清单。不会覆盖还在原位的错件或解除暂停。单条暂停期间只登记恢复请求。操作后重新核对文件、异常和版本。改变已交付内容需要另行决定，符合条件时用[退补与续单](#rounds)。
+
+**已交付但无法读取。** `delivered` 只表示交付，接收方反馈打不开时点「无法读取」，或执行 `node bin/agent-collab.mjs assist unreadable pack-01 3 muse A "接收端没有读取权限"`，状态记为 `unreadable`。先检查原目录、权限和文件版本，恢复后重新验读这一份。不要改成已读、重投或替换原件。
+
+<a id="independent"></a>
+
+## v0.5　独立复核与签收
+
+下例沿用上面的完整材料单。任务版本仅示意，每次先用 `assist show pack-01` 核对，出现暂停、在途写入、异常或版本变更就停下。材料操作成功后核对返回的 `status`、`version`、`issues`、`affected`。`next=stop` 不提供发送许可。
+
+1. **验读输入。** 确认任务已发且处于 `sent`，用 `node bin/agent-collab.mjs assist instructions pack-01` 只读查看该阶段说明。输出含本机路径，仅供已获准的操作者使用。接收方只读指定输入、该阶段清单和其中点名的文件，核对清单摘要、编号、版本及大小，从原始字节独立计算每份文件的 SHA-256。收到实际反馈后点「登记验读」，或用 `node bin/agent-collab.mjs assist read pack-01 3 muse A INPUT_SHA256`，将占位符替换为接收方回报的 64 位小写十六进制值。禁止从源清单代填。相符后记为 `read`。普通文件单全部验读后直接进入第 4 步。
+2. **锁定独立预期。** 接收方先提交预期与推导依据，各限 1–4000 个 UTF-16 码元。在管理页点「锁定独立预期」，或将其原文按下例存为 `../sample/expect.json`，执行 `node bin/agent-collab.mjs assist expect pack-01 4 muse ../sample/expect.json`。锁定后不能改写，实际文件和未开放清单仍保存在共享区外。
+
+   ```json
+   {"expectation":"3","basis":"按顺序数出 a、b、c 三个字符。"}
+   ```
+
+3. **本人批准开放。** 核对 `materials.expected.hash`、独立依据、范围与授权。本人同意后点「批准开放实际材料」，或执行 `node bin/agent-collab.mjs assist release pack-01 5 "本人核对预期后同意开放本单实际材料"`。只开放一次。若有缺件先按[同版补交](#materials)补齐，再取本阶段说明，逐份验读实际材料。示例中 B 用 `node bin/agent-collab.mjs assist read pack-01 6 muse B ACTUAL_SHA256`。有过补交或其他操作时版本会不同。
+4. **比对并交付。** 所有文件验读相符后生成 `materials.materialHash`。再查 `assist instructions pack-01`。独立复核人按锁定的预期比对实际材料，说明差异、缺件和未验项。将下例两处摘要换成原单的真实值，按[文件协议](#files)发布 `pack-01.result.json`。输入错版、材料未就绪或摘要不符都不能合并。也可由本人在管理页回填原文。
+
+   ```json
+   {"inputHash":"替换为本单输入摘要","materialHash":"替换为本单材料摘要","result":"输入有三个字符，实际记录为 3，核对相符。"}
+   ```
+
+5. **独立签收。** 进入 `receipt` 后由本人核对，或[请原发起方签收](#receipt)。签收的对象是本轮报告，发现差异也可交付完整报告。工作台核对登记的摘要与原件，不能认证身份、证明材料已被理解或替代独立判断。阶段开放依赖可信的本机操作和目录权限，已开放的副本无法自动收回。
+
+### 复算阶段摘要
+
+协议对象沿用[文件协议](#files)的紧凑序列化和 SHA-256 规则，省略值为 `undefined` 的字段。单文件摘要直接取原始字节。清单摘要 `inputManifestHash` 和 `actualManifestHash` 直接取对应清单完整字节。工作台按 `JSON.stringify({ id, inputHash, phase, files }, null, 2) + '\n'` 生成清单，各项顺序为 `key, source, version, file, size`。
+
+以下 `hash` 表示对紧凑 JSON 的 UTF-8 字节计算 SHA-256。`inputs` 按输入清单顺序列出各文件摘要字符串。`files` 先按输入清单、再按实际清单排列，每项仅取 `{ key, sha256 }`。普通文件单省略 `expectedHash` 和 `actualManifestHash`。结果摘要再绑定本单的 `materialHash`，签收文件格式不变。
+
+```js
+const expectedHash = hash({ id, inputHash, inputManifestHash, inputs, actor, expectation, basis })
+const materialHash = hash({ id, inputHash, inputManifestHash, expectedHash, actualManifestHash, files })
+const resultHash = hash({ id, inputHash, materialHash, result })
+```
 
 <a id="assist"></a>
 
@@ -401,7 +560,7 @@ node bin/agent-collab.mjs assist begin round-01 5 muse "接收方已确认开始
 
 ### 请原发起方签收
 
-使用[后台流程](#assist)右栏的三条命令。页面「签收结果」和「拒收结果」会直接记录本人的决定，不能用来发起委托。委托时由原发起方读回两份文件，核查编号、方向和摘要，按原问题独立判断。证据不够就说明阻塞，不能预填同意。
+使用[后台流程](#assist)右栏的三条命令。页面「签收结果」和「拒收结果」会直接记录本人的决定，不能用来发起委托。委托时由原发起方读回输入和结果，核查编号、方向和摘要。材料单还要按本次指令核对已开放的清单和原件，按原问题独立判断。证据不够就说明阻塞，不能预填同意。
 
 状态仍为 `receipt` 时，`receiptDelivery` 的 `review`、`verified`、`sent` 分别表示已登记、已核对和已发送复核请求，均未完成签收。即使重启或暂停后继续也不要再登记复核。检查原会话与原件，等待签收文件，或由本人确认不会重复签收后裁定。工作台识别到提前回执会拒绝，须先另存并移出，主动重新核对，再请原发起方按有效结果重新验算。
 
@@ -468,7 +627,7 @@ node bin/agent-collab.mjs assist show round-01 --notes
 
 「核实未发」只适用于消息从未发出的情况。对方是否已执行不明时，暂停并保留原号，等本人核对。
 
-已确认发出时，先登记已发送。若对方明确确认尚未开始，用 `hold` 记录原因。仅限 `held` 且 `previous=sent`、未登记收件、无结果或临时件，并且本人已批准此单继续一次时，执行 `node bin/agent-collab.mjs assist resume-unstarted 任务号 暂停后的版本 "未执行证据与本次授权依据"`。只恢复至待处理，保留原消息与历史，每单最多一次。之后仍须重新核对现场并经过两次检查。不得依据文件内容自行扩大权限。Dot 若需使用本机文件命令，先确认本次仅允许指定文件的读取、临时写入和改名。其他操作仍禁止。
+已确认发出时，先登记已发送。若对方明确确认尚未开始，用 `hold` 记录原因。仅限 `held` 且 `previous=sent`、未登记收件或任何材料读取尝试、无结果或临时件，并且本人已批准此单继续一次时，执行 `node bin/agent-collab.mjs assist resume-unstarted 任务号 暂停后的版本 "未执行证据与本次授权依据"`。只恢复至待处理，保留原消息与历史，每单最多一次。之后仍须重新核对现场并经过两次检查。不得依据文件内容自行扩大权限。Dot 若需使用本机文件命令，先确认本次仅允许指定文件的读取、临时写入和改名。其他操作仍禁止。
 
 <a id="faults"></a>
 

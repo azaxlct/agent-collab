@@ -1,5 +1,6 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import type { Board, Command, Role, Status } from '../shared/model.ts'
+export { hasFileProblem } from '../shared/attention.ts'
 
 export const role: Record<Role, string> = { dot: 'Dot', muse: 'Muse' }
 export const status: Record<Status, string> = {
@@ -26,9 +27,33 @@ export function when(ms: number, short = false) {
   return date + pad(d.getHours()) + ':' + pad(d.getMinutes())
 }
 
-export function hasFileProblem(board: Board, id: string) {
-  const prefix = id.toLowerCase() + '.'
-  return board.problems.some(({ file }) => file === '工作区' || file.toLowerCase().startsWith(prefix))
+export function elapsed(since: number, now: number) {
+  const minutes = Math.floor((now - since) / 60000)
+  if (minutes < 1) return '不足 1 分钟'
+  if (minutes < 60) return minutes + ' 分钟'
+  return Math.floor(minutes / 60) + ' 小时' + (minutes % 60 ? ' ' + minutes % 60 + ' 分钟' : '')
+}
+
+// Update only the local display clock. Inbox refreshes still come exclusively
+// from the existing event stream or an explicit operator action.
+export function useDisplayClock() {
+  const now = ref(Date.now())
+  let timer: ReturnType<typeof setTimeout> | undefined
+  function update() {
+    clearTimeout(timer)
+    if (document.hidden) return
+    now.value = Date.now()
+    timer = setTimeout(update, 60_000)
+  }
+  onMounted(() => {
+    document.addEventListener('visibilitychange', update)
+    update()
+  })
+  onUnmounted(() => {
+    document.removeEventListener('visibilitychange', update)
+    clearTimeout(timer)
+  })
+  return now
 }
 
 export function useBoard() {

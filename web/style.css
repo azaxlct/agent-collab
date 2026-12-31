@@ -434,6 +434,11 @@ main {
 .detail header {
   justify-content: space-between;
 }
+.row-head,
+.wait,
+.material-head {
+  flex-wrap: wrap;
+}
 .route {
   font-size: 13px;
   color: var(--sub);
@@ -548,6 +553,17 @@ time {
 .next p + p {
   margin-top: 6px;
 }
+.wait,
+.material-head {
+  display: flex;
+  gap: 3px 12px;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.wait span {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
 .next.review,
 .next.returned,
 .next.held {
@@ -575,6 +591,23 @@ time {
   font-size: 13px;
   padding: 0 11px;
   height: 34px;
+}
+.material {
+  padding-block: 12px;
+  border-top: 1px solid var(--line);
+}
+.materials > p,
+.materials > .buttons {
+  margin-block: 8px;
+}
+.material p {
+  margin-top: 4px;
+}
+.material-head strong {
+  min-inline-size: 0;
+}
+.material .buttons {
+  margin-top: 9px;
 }
 details {
   border-top: 1px solid var(--line);
@@ -671,6 +704,10 @@ legend {
 }
 .fields textarea {
   line-height: 1.65;
+}
+.fields summary {
+  min-height: auto;
+  padding-block: 8px;
 }
 .link-option {
   display: flex;

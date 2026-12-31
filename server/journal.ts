@@ -1,12 +1,18 @@
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync, lstatSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Task } from '../shared/model.ts'
+import type { Diagnostics, Material, Task } from '../shared/model.ts'
 import { Relay } from './relay.ts'
 import { requireState } from './protocol.ts'
 
 export interface Entry {
   task: Task
+  // Only task is exposed to the management page. Never copy sealed metadata
+  // or the private retry digest into the public task or its activity log.
+  sealed?: Material[]
+  packageDigest?: string
+  publishing?: string[]
+  diagnostics?: Diagnostics
   inputPublished: boolean
   resultPublished: boolean
   receiptPublished: boolean
@@ -91,12 +97,25 @@ export class Journal {
     const r = this.#db.prepare('SELECT data FROM tasks WHERE id=?').get(id)
     return r ? (JSON.parse(String(r.data)) as Entry) : undefined
   }
+  asset(id: string, key: string): Buffer {
+    const row = this.#db.prepare('SELECT bytes FROM assets WHERE task=? AND name=?').get(id, key)
+    requireState(row?.bytes instanceof Uint8Array, '材料原件缺失，请核对工作区备份')
+    return Buffer.from(row.bytes)
+  }
   // The same record commits the state transition and outstanding relay/file
   // work. Reconciliation repeats only unconfirmed, idempotent local effects.
-  save(entry: Entry, changed = true) {
+  save(entry: Entry, changed = true, assets?: Map<string, Buffer>) {
     const json = JSON.stringify(entry)
     this.#db.exec('BEGIN IMMEDIATE')
     try {
+      // Commit the immutable bytes and their publication intent together.
+      // Ordinary text workspaces need no migration or extra files.
+      if (assets?.size) {
+        this.#db.exec(`CREATE TABLE IF NOT EXISTS assets (
+          task TEXT NOT NULL, name TEXT NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(task,name))`)
+        const insert = this.#db.prepare('INSERT INTO assets VALUES(?,?,?)')
+        for (const [key, bytes] of assets) insert.run(entry.task.id, key, bytes)
+      }
       this.#db
         .prepare('INSERT INTO tasks VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data')
         .run(entry.task.id, json)

@@ -1,14 +1,19 @@
 import { createHash } from 'node:crypto'
 import type { Role, Task, TaskContext } from '../shared/model.ts'
 
-export class Conflict extends Error {}
+type FailureCode = 'stale-version' | 'paused' | 'held' | 'write-in-progress' | 'files-unresolved' |
+  'version-mismatch' | 'slot-mismatch' | 'already-delivered' | 'already-recorded' | 'digest-mismatch' | 'incomplete-phase'
+export class Conflict extends Error {
+  code?: FailureCode
+  key?: string
+}
 export class Invalid extends Error {}
 
 const textLimit = 16000
 export const decisionReasonLimit = 500
 
-export function requireState(ok: unknown, reason: string): asserts ok {
-  if (!ok) throw new Conflict(reason)
+export function requireState(ok: unknown, reason: string, code?: FailureCode, key?: string): asserts ok {
+  if (!ok) throw Object.assign(new Conflict(reason), { code, key })
 }
 export function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value))
@@ -44,7 +49,7 @@ export function parseUniqueJson(text: string): unknown {
   }
   // JSON.parse 合并同名键（含转义形式），可能把已有草稿覆盖成空闲。
   // 去掉字符串后，每个冒号应对应一个保留的键，包括命令内的 facts 字段。
-  const structure = text.replace(/"(?:[^"\\]|\\.)*"/g, '')
+  const structure = text.replace(/"[^"\\]*(?:\\.[^"\\]*)*"/g, '')
   if (structure.split(':').length - 1 !== keys) throw new Invalid('JSON 含重复字段，请核对原件')
   return value
 }
@@ -56,20 +61,20 @@ export function parse(text: string, fields: string[]) {
   return obj
 }
 export const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-export function request(id: string, data: Record<string, unknown>, context?: TaskContext) {
+export function request(id: string, data: Record<string, unknown>, context?: TaskContext, packageId?: string) {
   const from = data.from
   if (from !== 'dot' && from !== 'muse') throw new Invalid('发起方只能是 dot 或 muse')
   const to: Role = from === 'dot' ? 'muse' : 'dot'
   const title = content(data.title, '标题', 100).trim()
   if (/[\n\r]/.test(title)) throw new Invalid('标题须为单行')
   const body = content(data.body, '任务正文')
-  const input = { id, from: from as Role, to, title, body, ...(context && { context }) }
+  const input = { id, from: from as Role, to, title, body, ...(context && { context }), ...(packageId && { packageId }) }
   return { ...input, inputHash: hash(input) }
 }
 
 export function inputText(t: Task) {
-  const { id, from, to, title, body, context, inputHash } = t
-  return JSON.stringify({ id, from, to, title, body, context, inputHash }, null, 2) + '\n'
+  const { id, from, to, title, body, context, packageId, inputHash } = t
+  return JSON.stringify({ id, from, to, title, body, context, packageId, inputHash }, null, 2) + '\n'
 }
 export function assignment(t: Task) {
   const intro = t.resumedUnstarted ? '获准继续上次明确未读写的同号任务一次。' : ''

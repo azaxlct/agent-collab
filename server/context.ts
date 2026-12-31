@@ -2,7 +2,7 @@ import { z } from 'zod'
 import type { Role, Task, TaskContext } from '../shared/model.ts'
 import { Invalid, parseUniqueJson, requireState } from './protocol.ts'
 
-const reference = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/)
+export const reference = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/)
 const step = z.int().min(1).max(20)
 // Zod emits fields in declaration order, so the same draft has a stable digest
 // regardless of the order of keys in an external JSON document.
@@ -20,10 +20,10 @@ const context = z.strictObject({
   ? !c.kind && !c.parentId && !c.parentResultHash
   : !!c.kind && !!c.parentId && !!c.parentResultHash))
 
-const draft = z.strictObject({
+export const draft = z.strictObject({
   from: z.enum(['dot', 'muse']),
-  title: z.string(),
-  body: z.string(),
+  title: z.string().min(1).max(100).regex(/^[^\r\n]+$/),
+  body: z.string().min(1).max(16000),
   context: context.optional()
 })
 

@@ -2,6 +2,7 @@ import { Command, CommanderError, Option } from 'commander'
 import { execaNode, getOneMessage, sendMessage } from 'execa'
 import manifest from '../package.json' with { type: 'json' }
 import { assist } from './assist.ts'
+import { inputSchema } from './pack.ts'
 import { openBoard } from './browser.ts'
 import { once } from 'node:events'
 import { lstatSync } from 'node:fs'
@@ -224,16 +225,26 @@ cli.command('codex-hook').description('仅接收 Codex PermissionRequest 事件�
 
 // Select the instance by workspace even when the OS chose a port. Explicit
 // configuration mismatches must not send a command to another instance.
-const tasks = cli.command('assist').description('操作正在运行的工作区，观察 JSON 可用 - 从标准输入读取')
+const tasks = cli.command('assist').description('操作本机工作区，观察 JSON 可用 - 从标准输入读取')
 tasks.action(() => { tasks.help() })
+tasks.command('schema [type]').description('离线输出 JSON Schema，类型为 create（默认）、pack、supply 或 expect')
+  .action((type?: string) => { console.log(JSON.stringify(inputSchema(type))) })
 for (const [spec, help] of Object.entries({
   list: '扫描共享区并查询任务摘要',
   watch: '订阅本机队列事件',
+  inbox: '只读列出需要本人处理的任务、等待时间及恢复条件',
+  'instructions <id>': '只读查看已发材料单的本步操作说明，不发送',
   'show <id>': '只读查询单条任务、处理进度及前后轮关联',
   'history <id>': '只读查询单据与操作时间线',
   find: '按外部编号查找各轮任务，不扫描共享区',
   'export <id>': '向标准输出导出单据和历史草稿',
   'create <id> <file>': '从 UTF-8 JSON 文件建单，不发消息',
+  'supply <id> <version> <file>': '按清单补交原单缺少的文件',
+  'restore-file <id> <version> <key>': '从本机账本恢复缺失的已公开文件，不覆盖已有文件',
+  'read <id> <version> <actor> <key> <sha256>': '核对接收方实际读回的文件摘要',
+  'unreadable <id> <version> <actor> <key> <reason>': '记录接收方无法读取文件的原因',
+  'expect <id> <version> <actor> <file>': '从 JSON 文件锁定独立预期及依据',
+  'release <id> <version> <reason>': '经本人批准后开放实际材料',
   'receive <id> <version> <actor> <evidence>': '登记接收方实际收件依据',
   'claim <id> <version> <actor> <evidence>': '登记接收方认领依据',
   'begin <id> <version> <actor> <evidence>': '登记接收方开始处理的依据',
@@ -251,10 +262,14 @@ for (const [spec, help] of Object.entries({
   'receipt-sent <id> <version>': '确认签收请求已发'
 })) {
   const command = tasks.command(spec).description(help)
+  if (command.name() === 'create') command.option('--root <dir>', '含材料时必填，仅授权此目录中清单点名的文件')
+  if (command.name() === 'supply') command.requiredOption('--root <dir>', '仅授权此目录中清单点名的文件')
   if (command.name() === 'find') command
     .requiredOption('--external-id <id>', '外部任务编号，区分大小写')
     .option('--project-id <id>', '仅查指定项目')
     .option('--attempt-id <id>', '仅查指定尝试号')
+    .option('--trace', '按项目、原单和尝试还原各轮交接、异常和恢复')
+    .option('--notes', '仅与 --trace 合用，包含已记录的原因等私有备注')
   if (['show', 'history', 'export'].includes(command.name()))
     command.option('--notes', '包含操作备注、处理依据和决定理由，分享前请核对内容')
   if (command.name() === 'export')
@@ -263,10 +278,18 @@ for (const [spec, help] of Object.entries({
     const cfg = config()
     // inspect may change cwd for a short Unix socket path.
     const args = [...command.args]
-    if (command.name() === 'create') args[1] = resolve(args[1])
+    const options = command.opts()
+    if (['create', 'supply', 'expect'].includes(command.name()))
+      args[args.length - 1] = resolve(args.at(-1)!)
+    if (options.root !== undefined) {
+      if (!options.root.trim()) throw new Error('需要明确指定材料目录')
+      options.root = resolve(options.root)
+    }
     const state = await inspect(cfg)
     if (!state.running || !matchesExplicit(cfg, state)) throw new Error('请先用 status 核对工作区、端口和共享目录')
-    const data = await assist([command.name(), ...args], Number(new URL(state.url).port), command.opts())
+    const data = await assist([command.name(), ...args], Number(new URL(state.url).port), {
+      ...options, workspace: { home: cfg.home, exchange: state.exchange }
+    })
     console.log(data && 'markdown' in data ? data.markdown : JSON.stringify(data))
   })
 }

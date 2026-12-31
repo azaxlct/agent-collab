@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execa, execaNode } from 'execa'
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
@@ -38,7 +39,7 @@ function fixture(t: TestContext) {
   const home = join(root, 'long path '.repeat(10) + '中文')
   const bin = join(root, 'bin', 'agent-collab.mjs')
   const dist = join(root, 'dist')
-  for (const path of ['server', 'bin', 'package.json', '.nvmrc']) cpSync(path, join(root, path), { recursive: true })
+  for (const path of ['server', 'shared', 'bin', 'package.json', '.nvmrc']) cpSync(path, join(root, path), { recursive: true })
   const linkDependencies = () => symlinkSync(resolve('node_modules'), join(root, 'node_modules'),
     process.platform === 'win32' ? 'junction' : 'dir')
   linkDependencies()
@@ -253,6 +254,75 @@ test('从调用目录读取 UTF-8 请求文件，不泄漏正文，不重复创�
   assert.equal((await cli(['assist','list'])).tasks.length, 1)
 })
 
+test('外部 CLI 按原单查证大文件交接，重启后锁定预期、同版补件与签收均只确认一次', async t => {
+  const { root, env, cli, opens } = fixture(t)
+  const call = (...args: string[]) => cli(['assist', ...args])
+  const id = 'item-1'
+  const source = join(root, '材料 source')
+  const draft = join(root, 'request.json')
+  const exchange = (name: string) => join(env.COLLAB_EXCHANGE, id + '.' + name)
+  const sha = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex')
+  const context = { projectId: 'yakusokux-qa', externalId: 'sample-1', attemptId: 'trial1',
+    round: 1, maxRounds: 2, materialVersion: 'v1' }
+  const trace = () => call('find', '--trace', '--project-id', context.projectId,
+    '--external-id', context.externalId, '--attempt-id', context.attemptId)
+  const actual = { key: 'sealed', phase: 'actual', version: 'v1', source: 'dot' }
+  mkdirSync(source)
+  writeFileSync(join(source, 'input.bin'), Buffer.alloc(160 * 1024, 65))
+  writeFileSync(join(source, '对照.txt'), 'private-answer')
+  writeFileSync(draft, JSON.stringify({ from: 'dot', title: 'private-title', body: 'private-text', context,
+    materials: { independent: true, files: [
+      { key: 'A', phase: 'input', version: 'v1', source: 'dot', path: 'input.bin', sha256: sha(join(source, 'input.bin')) },
+      { ...actual, state: 'missing' }
+    ] } }))
+  await cli('start')
+  const create = ['create', id, draft, '--root', relative(tmpdir(), source)]
+  assert.equal((await call(...create)).issues, 0)
+  assert.equal((await call(...create)).version, 1)
+  const facts = { target: 'muse', dedicated: true, loggedIn: true, idle: true, input: 'empty', unchanged: true, background: true }
+  assert.equal((await call('gate', id, '1', JSON.stringify(facts))).next, 'fill-once')
+  await call('sent', id, '2')
+  await call('read', id, '3', 'muse', 'A', sha(exchange('asset-A.bin')))
+  writeFileSync(draft, JSON.stringify({ expectation: 'private-expectation', basis: 'private-basis' }))
+  await call('expect', id, '4', 'muse', draft)
+  await cli('stop')
+  await cli('start')
+  const held = await trace()
+  assert.equal(held.current.blocker, 'release-approval')
+  assert.doesNotMatch(JSON.stringify(held), /private-|sealed|材料 source|\.txt/)
+  assert.equal(held.matches[0].diagnostics[0].code, 'same-request')
+  assert.equal(existsSync(exchange('actual.json')), false)
+  await call('release', id, '5', 'private-consent')
+  const supply = ['supply', id, '6', draft, '--root', source]
+  const prepare = (version: string) => writeFileSync(draft, JSON.stringify({
+    files: [{ ...actual, version, path: '对照.txt', sha256: sha(join(source, '对照.txt')) }]
+  }))
+  prepare('v2')
+  await cli(['assist', ...supply], 1)
+  const blocked = await trace()
+  assert.equal(blocked.matches[0].diagnostics.at(-1).code, 'version-mismatch')
+  assert.deepEqual(blocked.current.missing, ['sealed'])
+  assert.equal(blocked.matches[0].version, 6)
+  prepare('v1')
+  await call(...supply)
+  await call('read', id, '7', 'muse', 'sealed', sha(exchange('asset-sealed.bin')))
+  const { inputHash, materials } = await call('show', id)
+  assert.equal((await call('instructions', id)).next, 'stop')
+  writeFileSync(exchange('result.json'), JSON.stringify({ inputHash, materialHash: materials.materialHash, result: 'private-result' }))
+  await call('list')
+  const { resultHash } = await call('show', id)
+  assert.ok(resultHash)
+  writeFileSync(exchange('receipt.json'), JSON.stringify({ resultHash, decision: 'accept', reason: 'private-reason' }))
+  await call('list')
+  const final = await trace()
+  assert.equal(final.current.status, 'accepted')
+  assert.equal(final.matches[0].history.filter((e: {action: string}) => e.action === 'sent').length, 1)
+  assert.doesNotMatch(JSON.stringify(final), /private-|\.txt|\.bin|材料 source/)
+  assert.equal((await call('inbox')).tasks.length, 0)
+  assert.equal((await trace()).revision, final.revision)
+  assert.equal(existsSync(opens), false)
+})
+
 test('按外部编号只读查轮次，收件和补件保留原进度，导出默认不带私人文本', async (t) => {
   const { cli, root, env, bin } = fixture(t)
   const { url } = await cli('start')
@@ -303,6 +373,20 @@ test('按外部编号只读查轮次，收件和补件保留原进度，导出�
   assert.equal(found.matches.length, 2)
   assert.equal(found.matches[0].nextId, 'second')
   assert.equal(found.matches[1].context.parentResultHash, previous.resultHash)
+  const tracing = ['find', '--external-id', 'Item-27', '--project-id', 'P.1', '--attempt-id', 'r1', '--trace']
+  const trace = await call(...tracing)
+  assert.equal(trace.matches.length, 2)
+  assert.equal(trace.current.id, 'second')
+  assert.equal(trace.current.round, 2)
+  assert.equal(trace.matches[0].history.at(-1).action, 'request-supplement')
+  assert.equal(trace.matches[0].supplement.outcome, 'round-created')
+  assert.equal(trace.matches[0].supplement.until, trace.matches[1].createdAt)
+  assert.equal(trace.matches[0].supplement.durationMs, trace.matches[1].createdAt - trace.matches[0].history.at(-1).at)
+  assert.ok(trace.matches[0].diagnostics.some((d: { code: string }) => d.code === 'stale-version'))
+  assert.doesNotMatch(JSON.stringify(trace), /private-|inputFile|prompt|resultFile|example\.invalid/)
+  assert.equal((await call(...tracing, '--notes')).matches[0].reason, supplement)
+  await cli(['assist', 'find', '--external-id', 'Item-27', '--trace'], 1)
+  assert.equal((await call(...tracing)).revision, matches.revision)
   assert.deepEqual((await call('find', '--external-id', 'item-27')).matches, [])
   const history = await call('history', 'first')
   assert.equal(history.revision, matches.revision)

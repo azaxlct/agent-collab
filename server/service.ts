@@ -30,7 +30,8 @@ export class Service extends EventEmitter {
       if (event === 'unlinkDir' && file === this.#queue.exchange.folder) {
         this.#stopWatching('共享目录已移除，请核对原目录后重启。')
       } else if (
-        (file.endsWith('.json') || file.endsWith('.result.part') || file.endsWith('.receipt.part')) &&
+        (file.endsWith('.json') || file.endsWith('.result.part') || file.endsWith('.receipt.part') ||
+          (file.includes('.asset-') && file.endsWith('.bin'))) &&
         this.#ready && !this.#closed && !this.#queued
       ) {
         this.#queued = setImmediate(() => {
@@ -101,12 +102,18 @@ export class Service extends EventEmitter {
       (before.revision !== board.revision ||
         JSON.stringify(before.problems) !== JSON.stringify(board.problems) ||
         // A partial file can hide a manual prompt without editing the ledger.
-        board.tasks.some((task, i) => !!task.prompt !== !!before.tasks[i]?.prompt))
+        board.tasks.some((task, i) => !!task.prompt !== !!before.tasks[i]?.prompt ||
+          task.pendingWrite !== before.tasks[i]?.pendingWrite))
     )
       this.emit('change')
   }
   state() {
     return this.#snapshot
+  }
+  trace(): Board {
+    // Read the same snapshot used by the UI. Never rescan files, re-arm a
+    // delivery or refresh notification timers for a diagnostic query.
+    return { ...this.#snapshot, diagnostics: this.#queue.diagnostics() }
   }
   reconcile() {
     if (this.#closed) return

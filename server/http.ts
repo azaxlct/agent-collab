@@ -29,12 +29,13 @@ function json(res: ServerResponse, code: number, data: unknown) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' })
   res.end(JSON.stringify(data))
 }
-async function readCommand(req: IncomingMessage) {
+async function readCommand(req: IncomingMessage, packageUpload: boolean) {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    if (size > 128 * 1024) throw new Invalid('请求超出 128 KiB')
+    if (size > (packageUpload ? 23 * 1024 * 1024 : 128 * 1024))
+      throw new Invalid(packageUpload ? '材料请求超出 23 MiB' : '请求超出 128 KiB')
     chunks.push(chunk)
   }
   const bytes = Buffer.concat(chunks)
@@ -60,14 +61,17 @@ export async function serve(root: string, port = 47831, exchange?: string) {
       (req.headers['sec-fetch-site'] && !['none', 'same-origin'].includes(req.headers['sec-fetch-site']))
     )
       return json(res, 403, { error: '仅支持本机同源访问' })
-    if (req.method === 'POST' && (path === '/api/command' || path === '/api/stop')) {
+    const packageUpload = path === '/api/materials'
+    if (req.method === 'POST' && (path === '/api/command' || path === '/api/stop' || packageUpload)) {
       if (
         origin !== 'http://' + host ||
         req.headers['x-collab'] !== 'local' ||
         req.headers['content-type']?.split(';')[0] !== 'application/json'
       )
         return json(res, 403, { error: '请从本机工作台操作' })
-      const command = await readCommand(req)
+      const command = await readCommand(req, packageUpload)
+      const op = object(command).op
+      if (packageUpload !== (op === 'pack' || op === 'supply')) throw new Invalid('请核对材料上传入口')
       if (stopping) return json(res, 503, { error: '服务正在停止' })
       if (path === '/api/stop') {
         // A confirmation left open across restarts must never stop the next
@@ -86,9 +90,9 @@ export async function serve(root: string, port = 47831, exchange?: string) {
       ping(res)
       return
     }
-    if (req.method === 'GET' && path === '/api/state') {
+    if (req.method === 'GET' && (path === '/api/state' || path === '/api/state?trace=1')) {
       res.setHeader('X-Collab-Instance', instance)
-      return json(res, 200, service.state())
+      return json(res, 200, path === '/api/state' ? service.state() : service.trace())
     }
     if (
       req.method === 'GET' &&
