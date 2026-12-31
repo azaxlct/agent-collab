@@ -31,22 +31,28 @@ export function taskId(value: unknown) {
     throw new Invalid('编号须以字母或数字开头，限 64 位字母、数字、下划线或短横线')
   return value
 }
-export function parse(text: string, fields: string[]) {
+export function parseUniqueJson(text: string): unknown {
   let value: unknown
+  let keys = 0
   try {
-    value = JSON.parse(text)
+    value = JSON.parse(text, (_key, item) => {
+      if (item && typeof item === 'object' && !Array.isArray(item)) keys += Object.keys(item).length
+      return item
+    })
   } catch {
     throw new Invalid('JSON 不完整或无效，请核对源文件')
   }
-  const obj = object(value)
+  // JSON.parse 合并同名键（含转义形式），可能把已有草稿覆盖成空闲。
+  // 去掉字符串后，每个冒号应对应一个保留的键，包括命令内的 facts 字段。
+  const structure = text.replace(/"(?:[^"\\]|\\.)*"/g, '')
+  if (structure.split(':').length - 1 !== keys) throw new Invalid('JSON 含重复字段，请核对原件')
+  return value
+}
+export function parse(text: string, fields: string[]) {
+  const obj = object(parseUniqueJson(text))
   if (Object.keys(obj).length !== fields.length || fields.some((k) => !Object.hasOwn(obj, k)))
     throw new Invalid('应包含且仅包含 ' + fields.join('、'))
   if (fields.some((k) => typeof obj[k] !== 'string')) throw new Invalid('共享文件的字段值必须是文本')
-  // JSON.parse 会合并同名键，含转义后相同的键。协议只接收平铺文本对象，
-  // 跳过每个完整字符串后，剩下的冒号数应与解析后的字段数一致。
-  const structure = text.replace(/"(?:[^"\\]|\\.)*"/g, '')
-  if (structure.split(':').length - 1 !== fields.length)
-    throw new Invalid('共享文件含重复字段，请核对原件')
   return obj
 }
 export const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')

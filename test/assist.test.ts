@@ -164,6 +164,26 @@ test('watch 只读事件摘要，暂停原因和正文不外显，服务退出�
   assert.match(stderr, /事件连接已结束/)
 })
 
+test('本机命令不接受重复的目标或观察字段，保留原单版本', async (t) => {
+  const app = await serve(temp(t), 0)
+  const headers = { Origin: app.url, 'X-Collab': 'local', 'Content-Type': 'application/json' }
+  try {
+    const before = app.service.command(task)
+    const command = JSON.stringify({ op: 'assist', id: task.id, version: 1, stage: 'gate', facts: idle })
+    for (const body of [
+      command.replace('"facts":{', '"facts":{"input":"draft",'),
+      command.replace('{', '{"id":"another",')
+    ]) {
+      const result = await fetch(app.url + '/api/command', { method: 'POST', headers, body })
+      assert.equal(result.status, 400)
+      assert.match(((await result.json()) as { error: string }).error, /重复/)
+      assert.deepEqual(app.service.state(), before)
+    }
+  } finally {
+    await app.close()
+  }
+})
+
 test('受监督命令行与本机服务双次核对仅成功一次，不触发真实界面或自动确认已发', async (t) => {
   const app = await serve(temp(t), 0)
   const port = new URL(app.url).port
@@ -204,6 +224,27 @@ test('受监督命令行与本机服务双次核对仅成功一次，不触发�
     await assert.rejects(cli('verify', 'R2', '3', JSON.stringify({ ...matches, target: 'dot' })))
     const fresh = await cli('gate', 'R2', '3', JSON.stringify({ ...idle, target: 'dot' }))
     assert.equal(fresh.next, 'fill-once')
+    await t.test('转义后同名的空闲状态不能授权提交', async () => {
+      const observation = JSON.stringify({ ...matches, target: 'dot' })
+      const ambiguous = observation.replace('{', '{"\\u0069dle":false,')
+      const result = await cli('verify', 'R2', '4', ambiguous)
+      assert.deepEqual(result, { id: 'R2', version: 5, status: 'held', next: 'stop' })
+    })
+    await t.test('重复的输入状态不能覆盖已有草稿', async () => {
+      app.service.command({ ...task, id: 'R3' })
+      const ambiguous = JSON.stringify(idle).replace('{', '{"input":"draft",')
+      const result = await cli('gate', 'R3', '1', ambiguous)
+      assert.deepEqual(result, { id: 'R3', version: 2, status: 'held', next: 'stop' })
+    })
+    await t.test('重复的本人确认不能解除暂停', async () => {
+      app.service.command({ ...task, id: 'R4', from: 'muse' })
+      await cli('hold', 'R4', '1', '等待本人确认')
+      const inputHash = app.service.state().tasks.find((item) => item.id === 'R4')!.inputHash
+      const observation = JSON.stringify({ ...idle, target: 'dot', inputHash, ownerConfirmed: true })
+      const ambiguous = observation.replace('{', '{"ownerConfirmed":false,')
+      await assert.rejects(cli('resume-pending', 'R4', '2', ambiguous))
+      assert.equal(app.service.state().tasks.find((item) => item.id === 'R4')!.status, 'held')
+    })
   } finally {
     await app.close()
   }

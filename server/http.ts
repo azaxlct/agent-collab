@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
 import { isUtf8 } from 'node:buffer'
 import { Service } from './service.ts'
-import { Conflict, Invalid } from './protocol.ts'
+import { Conflict, Invalid, parseUniqueJson } from './protocol.ts'
 
 const web = fileURLToPath(new URL('../dist/', import.meta.url))
 const guardHeaders = {
@@ -36,13 +36,9 @@ async function readCommand(req: IncomingMessage) {
     if (size > 128 * 1024) throw new Invalid('请求超出 128 KiB')
     chunks.push(chunk)
   }
-  try {
-    const bytes = Buffer.concat(chunks)
-    if (!isUtf8(bytes)) throw new Error()
-    return JSON.parse(bytes.toString())
-  } catch {
-    throw new Invalid('需要 UTF-8 JSON')
-  }
+  const bytes = Buffer.concat(chunks)
+  if (!isUtf8(bytes)) throw new Invalid('需要 UTF-8 JSON')
+  return parseUniqueJson(bytes.toString())
 }
 
 export async function serve(root: string, port = 47831, exchange?: string) {

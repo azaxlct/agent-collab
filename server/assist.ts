@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { get } from 'node:http'
 import { createInterface } from 'node:readline'
 import type { Board } from '../shared/model.ts'
-import { decisionReasonLimit, taskId } from './protocol.ts'
+import { decisionReasonLimit, parseUniqueJson, taskId } from './protocol.ts'
 
 function summary({ paused, listening, problems, tasks }: Board) {
   return {
@@ -84,7 +84,7 @@ async function main() {
   if (gate || verify || resume) {
     let facts: unknown
     try {
-      facts = JSON.parse(observation)
+      facts = parseUniqueJson(observation)
     } catch {
       facts = null
     }
