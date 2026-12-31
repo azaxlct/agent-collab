@@ -234,6 +234,10 @@ nav button:not(:disabled):hover,
 .side-bottom button.flat:not(:disabled):hover {
   background: #e7edef;
 }
+.side-bottom button.stop:not(:disabled):hover {
+  background: #fbeae7;
+  color: #9d3125;
+}
 nav button[aria-current],
 nav button[aria-current]:not(:disabled):hover {
   color: #075f59;
@@ -821,12 +825,14 @@ form footer {
     margin-left: 1px;
   }
   .side-bottom {
+    display: flex;
     position: absolute;
     top: 10px;
     right: 12px;
     padding: 0;
   }
   .side-bottom button.flat {
+    width: auto;
     font-size: 13px;
     height: 36px;
     padding: 0 8px;
@@ -891,6 +897,11 @@ form footer {
   .routes label {
     gap: 4px;
     font-size: 13px;
+  }
+}
+@media (max-width: 400px) {
+  .side-bottom .folder span {
+    display: none;
   }
 }
 @media (prefers-reduced-motion: reduce) {

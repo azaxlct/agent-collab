@@ -2,6 +2,7 @@ import { Command, CommanderError } from 'commander'
 import { execaNode, getOneMessage, sendMessage } from 'execa'
 import manifest from '../package.json' with { type: 'json' }
 import { assist } from './assist.ts'
+import { openBoard } from './browser.ts'
 import { once } from 'node:events'
 import { lstatSync } from 'node:fs'
 import { createServer } from 'node:net'
@@ -21,6 +22,7 @@ type Report = {
   started?: boolean
   url?: string
   exchange?: string
+  browserWarning?: string
   error?: string
   checks?: Check[]
   bark?: ReturnType<Reminders['state']>
@@ -144,6 +146,7 @@ async function output(report: Report, foreground = false, supervised = false) {
   if (worker) await sendMessage(report)
   else if (foreground && report.ok && report.url) {
     console.log('Agent Collab 本机工作台  ' + report.url)
+    if (report.browserWarning) console.log(report.browserWarning)
     console.log('共享目录  ' + report.exchange)
     if (report.bark) {
       const { dryRun, fault, seconds } = report.bark
@@ -152,7 +155,7 @@ async function output(report: Report, foreground = false, supervised = false) {
     }
     console.log(supervised ? '已核对两端本次观察，投递前仍须复查。' :
       '仅运行本机队列。后台交接前请打开并登录 Dot 和 Muse 专用页，执行 doctor --clients。')
-    console.log('程序不操作浏览器。按 Ctrl+C 停止，任务会保留。')
+    console.log('在管理界面点击「停止服务」或按 Ctrl+C 停止，任务会保留。')
   } else console.log(JSON.stringify(report))
 }
 
@@ -183,13 +186,23 @@ for (const [verb, help] of Object.entries({
       .option('--bark <owner/repo>', '通过指定 GitHub 仓库的 bark.yml 发送提醒')
       .option('--bark-dry-run', '仅在本机演练提醒，不调用 GitHub 或 Bark')
       .option('--blocked-after <seconds>', '阻塞提醒等待秒数，默认 180')
-  command.action(async ({ clients, bark, blockedAfter, barkDryRun = false }) => {
+  if (verb === 'start' || verb === 'run')
+    command.option('--no-open', '启动后不自动打开管理界面，也可设置 COLLAB_OPEN=0')
+  command.action(async ({ clients, bark, blockedAfter, barkDryRun = false, open }) => {
     if (barkDryRun && bark !== undefined) throw new Error('--bark 和 --bark-dry-run 只能选择一种')
     if (bark !== undefined) process.env.COLLAB_BARK_REPO = bark
     if (blockedAfter !== undefined) process.env.COLLAB_BLOCKED_AFTER = blockedAfter
     const cfg = config()
     const raw = clients ? await observeClients() : undefined
     const report = verb === 'start' ? await background(raw, barkDryRun) : await run(verb, cfg, raw, barkDryRun)
+    // Only the caller opens the page, after the worker confirms readiness.
+    if (open && process.env.COLLAB_OPEN !== '0' && report.ok && report.started && report.url) {
+      try {
+        await openBoard(report.url + '/')
+      } catch {
+        report.browserWarning = '服务已启动，无法自动打开管理界面，请手动打开 ' + report.url + '/'
+      }
+    }
     await output(report, verb === 'run', clients)
   })
 }

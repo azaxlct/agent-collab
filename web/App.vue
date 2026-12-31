@@ -19,7 +19,8 @@ import {
   RefreshCw,
   CircleAlert,
   X,
-  Cable
+  Cable,
+  Power
 } from '@lucide/vue'
 import type { Role, Status } from '../shared/model.ts'
 import { useBoard, role, status, when } from './board'
@@ -28,7 +29,9 @@ import Detail from './Detail.vue'
 import Tray from './Tray.vue'
 import logo from './mark.svg?no-inline'
 
-const { board, online, loaded, locked, saving, networkError, connect, issue } = useBoard()
+const {
+  board, online, loaded, locked, saving, networkError, connect, issue, stopped, stopInstance, stopService
+} = useBoard()
 const modal = useTemplateRef<InstanceType<typeof Actions>>('modal')
 const bins = [
   { id: 'all', name: '全部任务', icon: Inbox },
@@ -130,13 +133,17 @@ async function scan() {
       </button>
     </nav>
     <div class="side-bottom">
-      <button class="flat" :disabled="!loaded" @click="modal?.show('folder')">
-        <FolderOpen />共享文件夹
+      <button class="flat folder" aria-label="共享文件夹" :disabled="!loaded" @click="modal?.show('folder')">
+        <FolderOpen /><span>共享文件夹</span>
+      </button>
+      <button class="flat stop" :disabled="!stopInstance" @click="modal?.show('stop')">
+        <Power />停止服务
       </button>
       <div class="local" :class="{ offline: !online || networkError || !board.listening }">
         <i></i
         >{{
-          !online || networkError ? '等待本机连接' : board.listening ? '本机服务在线' : '文件监听异常'
+          stopped ? '本机服务已停止' :
+            !online || networkError ? '等待本机连接' : board.listening ? '本机服务在线' : '文件监听异常'
         }}
       </div>
     </div>
@@ -154,21 +161,25 @@ async function scan() {
       </div>
     </header>
 
-    <div v-if="networkError" class="banner warn" role="alert">
+    <div v-if="stopped" class="banner" role="status">
+      <Power /><span>服务已停止，已保存的任务仍在本机。重新启动后可连接工作台。</span>
+      <button class="flat" :disabled="saving" @click="connect">重新连接</button>
+    </div>
+    <div v-else-if="networkError" class="banner warn" role="alert">
       <Cable /><span>{{ networkError }}</span
       ><button class="flat" @click="connect">重新连接</button>
     </div>
     <div v-else-if="loaded && !board.listening" class="banner warn" role="alert">
       <CircleAlert />已停止操作。请核对异常详情，修复后重启本机服务。
     </div>
-    <div v-if="board.paused" class="banner" role="status">
+    <div v-if="board.paused && !stopped" class="banner" role="status">
       <CirclePause /><span>已暂停全部投递，仍可记录任务和接收结果。</span>
     </div>
     <div v-if="board.problems.length" class="banner warn">
       <CircleAlert /><span>{{ board.problems.length }} 项文件异常</span>
       <button class="flat" @click="modal?.show('problems')">查看详情</button>
     </div>
-    <div v-if="notice" class="banner" role="status">
+    <div v-if="notice && !stopped" class="banner" role="status">
       <span>{{ notice }}</span>
       <button class="icon" aria-label="关闭提示" @click="notice = ''"><X /></button>
     </div>
@@ -259,6 +270,8 @@ async function scan() {
     :board="board"
     :locked="locked"
     :saving="saving"
+    :stop-instance="stopInstance"
+    :stop-service="stopService"
     :submit="issue"
     @changed="changed"
     @reconnect="connect"

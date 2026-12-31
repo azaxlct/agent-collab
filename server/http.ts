@@ -1,11 +1,12 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { randomUUID } from 'node:crypto'
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
 import { isUtf8 } from 'node:buffer'
 import { Service } from './service.ts'
-import { Conflict, Invalid, parseUniqueJson } from './protocol.ts'
+import { Conflict, Invalid, object, parseUniqueJson } from './protocol.ts'
 
 const web = fileURLToPath(new URL('../dist/', import.meta.url))
 const guardHeaders = {
@@ -43,6 +44,9 @@ async function readCommand(req: IncomingMessage) {
 
 export async function serve(root: string, port = 47831, exchange?: string) {
   let service: Service | undefined
+  const instance = randomUUID()
+  let beforeClose: (() => void) | undefined
+  let stopping: Promise<void> | undefined
   const clients = new Set<ServerResponse>()
   const ping = (res: ServerResponse) => res.write('data: refresh\n\n')
   let host = ''
@@ -56,7 +60,7 @@ export async function serve(root: string, port = 47831, exchange?: string) {
       (req.headers['sec-fetch-site'] && !['none', 'same-origin'].includes(req.headers['sec-fetch-site']))
     )
       return json(res, 403, { error: '仅支持本机同源访问' })
-    if (req.method === 'POST' && path === '/api/command') {
+    if (req.method === 'POST' && (path === '/api/command' || path === '/api/stop')) {
       if (
         origin !== 'http://' + host ||
         req.headers['x-collab'] !== 'local' ||
@@ -64,6 +68,15 @@ export async function serve(root: string, port = 47831, exchange?: string) {
       )
         return json(res, 403, { error: '请从本机工作台操作' })
       const command = await readCommand(req)
+      if (stopping) return json(res, 503, { error: '服务正在停止' })
+      if (path === '/api/stop') {
+        // A confirmation left open across restarts must never stop the next
+        // workspace that happens to listen on this port.
+        const data = object(command)
+        if (Object.keys(data).length !== 1 || data.instance !== instance)
+          throw new Conflict('本机服务已变化，请在新管理页重新确认。')
+        return close(res)
+      }
       return json(res, 200, service.command(command))
     }
     if (req.method === 'GET' && path === '/api/events') {
@@ -73,7 +86,10 @@ export async function serve(root: string, port = 47831, exchange?: string) {
       ping(res)
       return
     }
-    if (req.method === 'GET' && path === '/api/state') return json(res, 200, service.state())
+    if (req.method === 'GET' && path === '/api/state') {
+      res.setHeader('X-Collab-Instance', instance)
+      return json(res, 200, service.state())
+    }
     if (
       req.method === 'GET' &&
       path &&
@@ -100,6 +116,33 @@ export async function serve(root: string, port = 47831, exchange?: string) {
       json(res, 500, { error: '未确认本次操作，请先重新核对原任务。' })
     })
   })
+  function close(reply?: ServerResponse) {
+    return stopping ??= shutdown(reply)
+  }
+  async function shutdown(reply?: ServerResponse) {
+    host = ''
+    beforeClose?.()
+    const stopped = once(server, 'close')
+    server.close()
+    let success = false
+    try {
+      await service!.close()
+      success = true
+    } finally {
+      for (const res of clients) res.end(success ? 'event: stopped\ndata: stopped\n\n' : '')
+      // server.close waits for this POST too. Flush its acknowledgement only
+      // after releasing the workspace, before tearing down other connections.
+      if (reply && !reply.destroyed) {
+        const sent = once(reply, 'close').catch(() => {})
+        reply.setHeader('Connection', 'close')
+        if (success) json(reply, 200, { stopped: true })
+        else json(reply, 500, { error: '停止未确认，请核对本机服务状态。' })
+        await sent
+      }
+      server.closeAllConnections()
+      await stopped
+    }
+  }
   try {
     // Reserve the actual port before opening either ledger or importing inbox
     // files. A separate preflight check cannot eliminate a concurrent bind.
@@ -117,14 +160,8 @@ export async function serve(root: string, port = 47831, exchange?: string) {
     return {
       url: 'http://' + host,
       service: active,
-      async close() {
-        for (const res of clients) res.end()
-        const stopped = once(server, 'close')
-        server.close()
-        server.closeAllConnections()
-        await stopped
-        await active.close()
-      }
+      onStopping(cleanup: () => void) { beforeClose = cleanup },
+      close: () => close()
     }
   } catch (e) {
     if (server.listening) {

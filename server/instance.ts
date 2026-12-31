@@ -75,21 +75,6 @@ export async function manage(app: App, home: string, reminders?: Reminders) {
   const auth = windows ? { hello: nonce(), token: nonce() } : undefined
   if (auth) endpoint(dir)
   else if (lstatSync(socket, { throwIfNoEntry: false })?.isSocket()) unlinkSync(socket)
-  let stopping: Promise<void> | undefined
-  function stop() {
-    if (!stopping) {
-      reminders?.close()
-      server.close()
-      // Remove only our own marker before app.close releases the writer lock.
-      if (auth && dir) {
-        try {
-          if (endpoint(dir)?.hello === auth.hello) unlinkSync(marker(dir))
-        } catch { /* A stale marker is handled on the next start. */ }
-      }
-      stopping = app.close()
-    }
-    return stopping
-  }
   const server = createServer((client) => {
     client.on('error', () => client.destroy())
     client.setTimeout(5000, () => client.destroy())
@@ -100,7 +85,7 @@ export async function manage(app: App, home: string, reminders?: Reminders) {
     let request = ''
     client.on('data', (chunk) => {
       request += chunk.toString()
-      if (request.length > 65 || stopping) return client.destroy()
+      if (request.length > 65 || !server.listening) return client.destroy()
       if (!request.includes('\n')) return
       if (pending) {
         if (request !== pending.token + '\n') return client.destroy()
@@ -116,7 +101,7 @@ export async function manage(app: App, home: string, reminders?: Reminders) {
       }
       if (request !== 'stop\n') return client.destroy()
       client.pause()
-      stop().then(() => client.end('stopped\n'), () => client.end('failed\n'))
+      app.close().then(() => client.end('stopped\n'), () => client.end('failed\n'))
     })
   })
   if (auth) server.listen(0, host)
@@ -139,8 +124,19 @@ export async function manage(app: App, home: string, reminders?: Reminders) {
       throw error
     }
   }
+  // CLI, signals and the management page all close the same instance.
+  app.onStopping(() => {
+    reminders?.close()
+    server.close()
+    // Remove only our own marker before releasing the writer lock.
+    if (auth) {
+      try {
+        if (endpoint(dir)?.hello === auth.hello) unlinkSync(marker(dir))
+      } catch { /* A stale marker is handled on the next start. */ }
+    }
+  })
   reminders?.start(app.service)
-  return stop
+  return app.close
 }
 
 export function matches(config: Config, instance: Instance) {

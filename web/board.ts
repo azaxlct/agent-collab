@@ -37,21 +37,25 @@ export function useBoard() {
   const online = ref(false)
   const loaded = ref(false)
   const saving = ref(false)
+  const stopped = ref(false)
+  const instance = ref('')
   const networkError = ref('')
-  const locked = computed(
-    () =>
-      !online.value || !loaded.value || !board.value.listening || saving.value || !!networkError.value
-  )
+  const busy = computed(() => !online.value || !loaded.value || saving.value || !!networkError.value)
+  const locked = computed(() => busy.value || !board.value.listening)
+  // A broken file watcher blocks task writes but must not prevent shutdown.
+  const stopInstance = computed(() => busy.value ? '' : instance.value)
   let stream: EventSource | null = null
   let seq = 0
 
   async function refresh() {
+    if (stopped.value) return
     const ticket = ++seq
     try {
       const response = await fetch('/api/state', { cache: 'no-store' })
       if (!response.ok) throw new Error()
       const state = (await response.json()) as Board
       if (ticket !== seq) return
+      instance.value = response.headers.get('X-Collab-Instance') ?? ''
       board.value = state
       loaded.value = true
       online.value = stream?.readyState === EventSource.OPEN
@@ -60,17 +64,53 @@ export function useBoard() {
       if (ticket === seq) networkError.value = '无法读取本机任务，已停用操作。'
     }
   }
+  function markStopped() {
+    seq++
+    stream?.close()
+    stream = null
+    online.value = false
+    stopped.value = true
+    networkError.value = ''
+  }
   function connect() {
     stream?.close()
+    stopped.value = false
     online.value = false
     networkError.value = ''
     stream = new EventSource('/api/events')
     stream.onmessage = refresh
+    stream.addEventListener('stopped', markStopped)
     stream.onerror = () => {
       online.value = false
       networkError.value = '本机服务连接中断。重连后将刷新任务，当前输入会保留。'
     }
     void refresh()
+  }
+
+  async function stopService(target: string) {
+    if (!target || target !== stopInstance.value) throw new Error('服务状态已变化，请重新核对。')
+    saving.value = true
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 10000)
+    try {
+      const response = await fetch('/api/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Collab': 'local' },
+        body: JSON.stringify({ instance: target }),
+        signal: controller.signal
+      })
+      if (!response.ok || (await response.json()).stopped !== true) throw new Error()
+      markStopped()
+    } catch {
+      // Another tab can complete the shutdown before this POST returns.
+      if (!stopped.value) {
+        networkError.value = '停止未确认，请用 status 核对原工作区。'
+        throw new Error(networkError.value)
+      }
+    } finally {
+      clearTimeout(timer)
+      saving.value = false
+    }
   }
 
   async function issue(command: Command) {
@@ -104,5 +144,5 @@ export function useBoard() {
 
   onMounted(connect)
   onUnmounted(() => stream?.close())
-  return { board, online, loaded, locked, saving, networkError, connect, issue }
+  return { board, online, loaded, locked, saving, networkError, connect, issue, stopped, stopInstance, stopService }
 }

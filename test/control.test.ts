@@ -45,7 +45,18 @@ function fixture(t: TestContext) {
   mkdirSync(join(dist, 'assets'), { recursive: true })
   writeFileSync(join(dist, 'index.html'), '<link href="/assets/a.css"><script src="/assets/a.js"></script>')
   for (const name of ['a.css','a.js']) writeFileSync(join(dist, 'assets', name), '/* test */')
-  const env = { ...process.env, COLLAB_HOME: home, COLLAB_PORT: '0', COLLAB_EXCHANGE: join(home, 'exchange') }
+  const env = { ...process.env, COLLAB_HOME: home, COLLAB_PORT: '0', COLLAB_EXCHANGE: join(home, 'exchange'),
+    COLLAB_OPEN: '0' }
+  // Replace the OS launcher in the isolated copy, even when a test opts in.
+  const opens = join(root, 'opens.txt')
+  writeFileSync(join(root, 'server', 'browser.ts'), `
+    import { appendFileSync } from 'node:fs'
+    export async function openBoard(url: string) {
+      const page = await fetch(url)
+      appendFileSync(new URL('../opens.txt', import.meta.url), [process.env.COLLAB_CHILD ?? '-', url, page.status].join(' ') + '\\n')
+      if (process.env.TEST_OPEN_FAIL) throw new Error('No browser')
+    }
+  `)
   async function cli(verb: string | string[], expected = 0, override = {}, input?: string) {
     const args = Array.isArray(verb) ? verb : input === undefined ? [verb] : [verb, '--clients']
     const { stdout, stderr, exitCode } = await execaNode(bin, args, {
@@ -62,8 +73,30 @@ function fixture(t: TestContext) {
       rmSync(root, { force: true, recursive: true, maxRetries: 5 })
     }
   })
-  return { bin, env, home, cli, dist, root }
+  return { bin, env, home, cli, dist, root, opens }
 }
+
+test('新实例就绪后才打开实际地址，后台只开一次，复用、自检、失败和静默调用不打扰', async (t) => {
+  const { cli, opens } = fixture(t)
+  const auto = { COLLAB_OPEN: undefined }
+  await cli('doctor', 0, auto)
+  await cli('start', 1, auto, '')
+  await cli('start')
+  await cli('stop')
+  await cli(['start', '--no-open'], 0, auto)
+  await cli('stop')
+  assert.equal(existsSync(opens), false)
+  const started = await cli('start', 0, auto)
+  assert.equal(started.browserWarning, undefined)
+  assert.equal((await cli('start', 0, auto)).started, false)
+  await cli('status', 0, auto)
+  await cli('stop', 0, auto)
+  assert.equal(readFileSync(opens, 'utf8'), `- ${started.url}/ 200\n`)
+  const again = await cli('start', 0, { ...auto, TEST_OPEN_FAIL: '1' })
+  assert.ok(again.ok && again.running && again.started)
+  assert.match(again.browserWarning, /手动打开/)
+  assert.equal((await cli('status')).url, again.url)
+})
 
 test('外部自检不落盘，双端条件不满足、依赖缺失或资源残缺均不能启动', async (t) => {
   const { cli, home, dist, root } = fixture(t)
@@ -146,14 +179,18 @@ test('无关端口被占用时启动失败，不收取文件，不停止其他�
 })
 
 test('前台模式也经过自检，崩溃后可清理失效通道并重新启动', async (t) => {
-  const { cli, bin, env } = fixture(t)
-  const child = spawn(process.execPath, [bin, 'run'], { env, stdio: ['ignore', 'pipe', 'inherit'] })
+  const { cli, bin, env, opens } = fixture(t)
+  const child = spawn(process.execPath, [bin, 'run'], {
+    env: { ...env, COLLAB_OPEN: undefined }, stdio: ['ignore', 'pipe', 'inherit']
+  })
   const exited = once(child, 'exit')
   try {
     const lines = createInterface({ input: child.stdout })
     const [line] = await once(lines, 'line', { signal: AbortSignal.timeout(6000) })
     assert.match(line, /127\.0\.0\.1/)
-    assert.equal((await cli('status')).running, true)
+    const status = await cli('status')
+    assert.equal(status.running, true)
+    assert.equal(readFileSync(opens, 'utf8'), `- ${status.url}/ 200\n`)
   } finally {
     child.kill('SIGKILL')
     await exited

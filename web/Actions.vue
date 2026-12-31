@@ -9,15 +9,18 @@ const props = defineProps<{
   locked: boolean
   saving: boolean
   submit: (cmd: Command) => Promise<void>
+  stopInstance: string
+  stopService: (target: string) => Promise<void>
 }>()
 const emit = defineEmits<{ changed: [id: string]; reconnect: [] }>()
-export type Modal = Action | 'create' | 'pause' | 'folder' | 'problems'
+export type Modal = Action | 'create' | 'pause' | 'folder' | 'problems' | 'stop'
 
 const dialog = ref<HTMLDialogElement>()
 const mode = ref<Modal>('create')
 const target = ref<Task>()
 const atRevision = ref(0)
 const pauseTarget = ref(false)
+const stopTarget = ref('')
 const taskId = ref('')
 const from = ref<Role>('dot')
 const title = ref('')
@@ -45,6 +48,7 @@ const labels: Record<Modal, [string, string, string?]> = {
   accept: ['签收结果', '确认签收', '请比对结果与任务要求。确认后任务结束，签收记录将保留。'],
   reject: ['拒收结果', '确认拒收', '此任务将结束，不会自动重新派发。请记录缺失或不符合要求的内容。'],
   pause: ['暂停全部投递', '确认暂停', '新任务仍会保存，在途结果仍可接收与签收。单条暂停不会改变。'],
+  stop: ['停止本机服务？', '确认停止', '当前工作区将停止收件和提醒，所有管理页都会断开。已保存的任务和暂停记录会保留，重启后会补收文件。'],
   folder: ['共享文件夹', '关闭'],
   problems: ['文件异常', '关闭']
 }
@@ -54,6 +58,7 @@ const detail = computed(() =>
     : labels[mode.value]
 )
 const stale = computed(() => {
+  if (mode.value === 'stop') return !!props.stopInstance && props.stopInstance !== stopTarget.value
   if (mode.value === 'pause') return props.board.revision !== atRevision.value
   const original = target.value
   if (!original) return false
@@ -65,9 +70,10 @@ const stale = computed(() => {
   return props.board.tasks.find((t) => t.id === original.id)?.version !== original.version
 })
 const needsText = computed(() => ['hold', 'accept', 'reject', 'complete', 'reset'].includes(mode.value))
+const unavailable = computed(() => mode.value === 'stop' ? !props.stopInstance : props.locked)
 const ready = computed(
   () =>
-    !props.locked &&
+    !unavailable.value &&
     !stale.value &&
     (!needsText.value || !!text.value.trim()) &&
     (mode.value !== 'create' || (!!title.value.trim() && !!body.value.trim()))
@@ -80,6 +86,7 @@ async function show(which: Modal, task?: Task) {
   target.value = task
   atRevision.value = props.board.revision
   pauseTarget.value = !props.board.paused
+  stopTarget.value = props.stopInstance
   text.value = error.value = ''
   if (which === 'create') {
     taskId.value = 'T-' + crypto.randomUUID()
@@ -93,6 +100,16 @@ defineExpose({ show })
 
 async function submit() {
   if (!ready.value) return
+  if (mode.value === 'stop') {
+    error.value = ''
+    try {
+      await props.stopService(stopTarget.value)
+      dialog.value?.close()
+    } catch (e) {
+      error.value = (e as Error).message
+    }
+    return
+  }
   let cmd: Command
   if (mode.value === 'create') {
     cmd = {
@@ -205,27 +222,27 @@ async function submit() {
             ></textarea>
           </label>
         </template>
-        <p v-if="!info && (stale || error || (locked && !saving))" class="error" role="alert">
+        <p v-if="!info && (stale || error || (unavailable && !saving))" class="error" role="alert">
           <AlertCircle />{{
-            stale ? '任务或全局状态已更新，请关闭后重新核对。' : error || '连接中断，恢复后再操作。'
+            stale ? '工作区状态已更新，请关闭后重新核对。' : error || '连接中断，恢复后再操作。'
           }}
         </p>
-        <button type="button" v-if="!info && locked && !saving" @click="emit('reconnect')">
+        <button type="button" v-if="!info && unavailable && !saving" @click="emit('reconnect')">
           重新连接
         </button>
       </div>
       <footer>
-        <button type="button" :disabled="saving" @click="dialog?.close()">
+        <button type="button" :autofocus="mode === 'stop'" :disabled="saving" @click="dialog?.close()">
           {{ info ? '关闭' : '取消' }}
         </button>
         <button
           v-if="!info"
           type="submit"
           class="primary"
-          :class="{ danger: ['cancel', 'reject', 'reset'].includes(mode) }"
+          :class="{ danger: ['cancel', 'reject', 'reset', 'stop'].includes(mode) }"
           :disabled="!ready"
         >
-          {{ saving ? '保存中…' : detail[1] }}
+          {{ saving ? (mode === 'stop' ? '停止中…' : '保存中…') : detail[1] }}
         </button>
       </footer>
     </form>

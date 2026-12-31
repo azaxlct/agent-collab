@@ -12,7 +12,7 @@ Windows 和 macOS 共用 [CLI 入口](../bin/agent-collab.mjs)。需要按[首�
 
 ```sh
 node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" --port 47832 doctor
-node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" --port 47832 start
+node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" --port 47832 start --no-open
 node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" status
 node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" assist list
 ```
@@ -27,12 +27,16 @@ node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" stop
 | --- | --- |
 | `doctor` | 只读自检，不创建工作区、不收件。核对 Node.js、SQLite、依赖、构建文件、目录与账本、工作区占用及端口。端口检查会短暂尝试绑定本机地址 |
 | `start` | 在后台执行自检，通过后建立服务并等待监听就绪。成功时核对 `ok=true`、`running=true`、`listening=true` 和实际 `url`、`exchange`。本次新建返回 `started=true`，同配置重调复用原服务并返回 `started=false` |
-| `run` | 自检后前台运行。成功时显示地址与目录，按 `Ctrl+C` 或从其他终端 `stop`。已有服务时拒绝再开 |
+| `run` | 自检后前台运行。成功时显示地址与目录，可在管理页停止、按 `Ctrl+C` 或从其他终端 `stop`。已有服务时拒绝再开 |
 | `status` | 查询实例，不扫描目录。未运行时返回 `{"ok":true,"running":false}`。运行中还要核对 `paused`、`issues` 与单条状态 |
 | `stop` | 关闭本工作区的网页接口、事件流、文件监听和数据库，已停止时可重复执行。不会关闭 Dot 或 Muse，不删除任务或解除暂停 |
 | `assist` | 先核对工作区，再连接实际端口。[建单](#files)、[查询](#status)、[分步交接](#assist)各用独立命令。输出为任务摘要或操作结果，按 `status`、`version` 和 `next` 判断，不沿用启停命令的响应结构 |
 
-**返回约定。** `doctor`、`start`、`status`、`stop` 向标准输出写一个 JSON 对象。成功退出码为 0。非零退出码、无输出或无法解析时停止后续步骤，核对 `error`、`checks` 中的失败项和 `clients`。启动确认等待约 20 秒，超时或控制通道断开时先查 `status`，切勿按端口结束进程。旧版服务没有控制通道时，在原终端按 `Ctrl+C` 正常退出再升级。
+**管理页。** `start`、`run` 和双击启动脚本在新服务就绪后，请系统默认浏览器打开一次实际监听地址。自检失败、单独执行 `doctor` 或复用服务时不打开。macOS 会请求在后台打开，浏览器仍可能切换标签。外部程序需要静默运行时加 `--no-open`，或设置环境变量 `COLLAB_OPEN=0`。打开失败时服务仍会运行，`start` 在 JSON 中返回 `browserWarning`，`run` 在终端提示。按 `url` 手动打开即可，无需重启。
+
+**从页面停服。** 选择「停止服务」并确认，只停止打开确认框时连接的实例。已连接的管理页会显示停服提示并停止自动重连，未提交的文字只留在原页面。关闭标签页不会停服。用原配置重启后可在同一地址点「重新连接」。若分配了新端口，请使用新的 `url`。如未确认是否停止，请用同一工作区的 `status` 核对 `running`。
+
+**返回约定。** `doctor`、`start`、`status`、`stop` 向标准输出写一个 JSON 对象。成功退出码为 0。非零退出码、无输出或无法解析时停止后续步骤，核对 `error`、`checks` 中的失败项和 `clients`。后台启动等待服务就绪约 20 秒，调用浏览器另等最多约 5 秒。超时或控制通道断开时先查 `status`，切勿按端口结束进程。旧版服务没有控制通道时，在原终端按 `Ctrl+C` 正常退出再升级。
 
 **检查范围。** `localReady` 表示本机启动条件，`clientsRequired` 表示本次是否要求双端就绪，`clientsReady` 表示本次观察是否全部合格。存在未合并的 SQLite 事务日志时，完整账本检查留到正式开库。只读检查不能证明 Windows 目录的所有写权限、助手的文件权限或磁盘后续写入一定成功。实际启动仍会争用端口与独占锁。已有异常按[恢复流程](#return)处理。
 
@@ -53,7 +57,7 @@ import { execaNode } from 'execa'
 
 export async function startCollab(entry, home, observation) {
   const { exitCode, stdout } = await execaNode(entry,
-    ['--home', home, '--port', '0', 'start', '--clients'],
+    ['--home', home, '--port', '0', 'start', '--clients', '--no-open'],
     { input: JSON.stringify(observation), reject: false, timeout: 30000 })
   const report = JSON.parse(stdout)
   if (exitCode !== 0 || !report.ok || !report.clientsReady || !report.running || !report.listening) {
