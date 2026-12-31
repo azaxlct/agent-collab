@@ -7,7 +7,7 @@ Agent Collab 是一个在本机运行的文本任务工作台。Dot 和 Muse 可
 | 在 Windows 或 macOS 上安装、自检、启停 | [快速开始](#start) · [浏览器准备](#clients) |
 | 让其他程序调工作台、创建任务或查进度 | [命令与返回值](docs/OPERATIONS.md#control) · [建单和文件协议](docs/OPERATIONS.md#files) |
 | 交接一份文本 | [手动操作](#first) · [委托 Codex](#delegate) · [请发起方签收](docs/OPERATIONS.md#receipt) |
-| 需要本人审核或协作长时间无进展 | [启用 Bark 提醒](docs/OPERATIONS.md#bark) · [接入 Codex 审批事件](docs/OPERATIONS.md#codex-hook) |
+| 需要本人审核或协作长时间无进展 | [本地演练](docs/OPERATIONS.md#bark-dry-run) · [启用 Bark 提醒](docs/OPERATIONS.md#bark) · [接入 Codex 审批事件](docs/OPERATIONS.md#codex-hook) |
 | 处理占用、断线和迟到结果 | [回到原单](docs/OPERATIONS.md#return) · [异常与备份](docs/OPERATIONS.md#faults) |
 | 了解实现和限制 | [需求与开发计划](docs/DEVELOPMENT_PLAN.md) · [实验记录](docs/EXPERIMENTS.md) |
 
@@ -43,6 +43,8 @@ npm run doctor
 也可以双击启动或停止默认工作区。Windows 用 [start.cmd](start.cmd) 和 [stop.cmd](stop.cmd)，macOS 用 [启动工作台.command](启动工作台.command) 和 [停止工作台.command](停止工作台.command)。快捷方式启动前台本机队列，窗口需保留。要检查双端，请用带 `--clients` 的命令。更新依赖后重装，更新页面后重新构建。
 
 ### 需要我介入时提醒我
+
+**只验证提醒时机**，用 `--bark-dry-run` 启动[本地演练](docs/OPERATIONS.md#bark-dry-run)。不需要设备密钥，不触发 GitHub Actions。任务和文件仍会正常处理，试用请选独立工作区。
 
 在自己的 GitHub 仓库配置 `BARK_URL_AND_KEY`，安装并登录 GitHub CLI 后，用下面的命令**代替普通后台启动**。把 `OWNER/REPO` 换成承载 [Bark 工作流](.github/workflows/bark.yml) 的仓库。需要同时核对网页时再加 `--clients`。
 

@@ -239,6 +239,42 @@ test('系统快捷方式能从其他目录启停同一工作区', async (t) => {
   }
 })
 
+test('本地演练覆盖继承的通知仓库，重启保留演练记录，不访问 gh 或消耗外发去重记录', async (t) => {
+  const { cli, home, root, env } = fixture(t)
+  const key = Object.keys(env).find((k) => k.toLowerCase() === 'path') ?? 'PATH'
+  const log = join(root, 'unexpected-gh.txt')
+  const override = { [key]: root, COLLAB_BARK_REPO: 'example/unused', FAKE_LOG: log }
+  const windows = process.platform === 'win32'
+  writeFileSync(join(root, windows ? 'gh.cmd' : 'gh'), windows
+    ? '@echo off\r\necho called>>"%FAKE_LOG%"\r\nexit /b 1\r\n'
+    : '#!/bin/sh\necho called >> "$FAKE_LOG"\nexit 1\n', { mode: 0o700 })
+  const options = ['--bark-dry-run', '--blocked-after', '30']
+  assert.equal((await cli(['doctor', ...options], 0, override)).ok, true)
+  assert.equal(existsSync(home), false)
+  assert.equal((await cli(['start', ...options, '--bark', 'example/live'], 1, override)).ok, false)
+  const start = await cli(['start', ...options], 0, override)
+  assert.equal(start.bark.dryRun, true)
+  assert.equal(start.bark.repo, undefined)
+  assert.equal(start.bark.seconds, 30)
+  assert.equal((await cli(['start', '--bark', 'example/live'], 1, override)).ok, false)
+  const request = join(root, 'source.json')
+  writeFileSync(request, JSON.stringify({ from: 'dot', title: '资料', body: 'private-body' }))
+  await cli(['assist','create','local-test',request])
+  await cli(['assist','approval','local-test','1','muse'])
+  const { bark } = await cli('status')
+  assert.equal(bark.latest.state, 'simulated')
+  assert.equal(bark.latest.source, 'muse')
+  assert.equal(bark.latest.kind, 'review')
+  assert.equal(bark.latest.runId, undefined)
+  await cli('stop')
+  const again = await cli(['start', ...options], 0, override)
+  assert.deepEqual(again.bark, bark)
+  await cli('stop')
+  assert.equal(existsSync(log), false)
+  assert.equal(existsSync(join(home, 'private', 'reminders.json')), false)
+  assert.doesNotMatch(readFileSync(join(home, 'private', 'reminders.dry-run.json'), 'utf8'), /private-body/)
+})
+
 test('命令行启用通知后从独立进程转交审批和 Codex 事件，测试中只用隔离的 gh 替身', async (t) => {
   const { env, root, cli, bin } = fixture(t)
   const log = join(root, 'dispatch.txt')
@@ -253,6 +289,9 @@ test('命令行启用通知后从独立进程转交审批和 Codex 事件，测�
   const args = ['start','--bark','example/unused','--blocked-after','30']
   const started = await cli(args, 0, sandbox)
   assert.equal(started.bark.seconds, 30)
+  assert.equal((await cli('start', 1, sandbox)).ok, false)
+  assert.equal((await cli('doctor', 0, sandbox)).bark.repo, 'example/unused')
+  assert.equal((await cli(['start', '--bark-dry-run', '--blocked-after', '30'], 1, sandbox)).ok, false)
   assert.equal(existsSync(log), false)
   assert.equal((await cli(['start','--bark','example/other'], 1, sandbox)).ok, false)
   const request = join(root, 'source.json')

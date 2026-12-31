@@ -71,7 +71,29 @@ export async function startCollab(entry, home, observation) {
 
 提醒只负责通知本人。看到通知后回原会话处理权限或审核，再核实工作台的暂停、交付和已发送记录。即使手机收到通知，也不会自动批准、签收、恢复或发下一条消息。
 
-### 启用与停止
+<a id="bark-dry-run"></a>
+
+### 只演练提醒，不通知手机
+
+在独立工作区试用时，可用 `--bark-dry-run` 检查本人审核、超时和重启去重。此选项只模拟提醒，建单、收件及状态变化仍会写入本机。以下示例在项目根目录运行，使用系统分配的端口。
+
+```sh
+node bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" --port 0 doctor --bark-dry-run
+node bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" --port 0 start --bark-dry-run --blocked-after 180
+```
+
+启动后先确认 `ok=true` 和 `bark.dryRun=true`。打开返回的 `url`，用虚构内容[建一张文本单](#files)。在页面暂停该单，等满 180 秒，执行下方第一条命令查看 `bark.latest`。应看到 `kind=blocked`、`source=workspace` 和 `state=simulated`，没有 `runId`。演练结束后再执行第二条命令。按相同配置重开时，仍处于原暂停的任务不会重复触发，`latest.at` 保持不变。
+
+```sh
+node bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" status
+node bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" stop
+```
+
+- 演练不调用 GitHub CLI 或 Bark，即使环境中配置了 `COLLAB_BARK_REPO`。同一条命令不能同时指定 `--bark` 和 `--bark-dry-run`。`run` 也支持演练。
+- 演练和真实提醒分别使用 `private/reminders.dry-run.json` 和 `private/reminders.json`。两份记录互不抵扣。切回真实模式时，仍待审核或已超时的任务可能立即触发通知。先检查原单。
+- 启动请求与运行中实例的提醒模式、目标仓库或阈值不同，启动会失败，**原服务保持原配置**。先查 `status`，核对实例后再决定是否停止。单独执行 `doctor` 可以检查运行中实例，不会切换模式。
+
+### 启用真实提醒与停止
 
 1. 在自己控制的 GitHub 仓库默认分支保留 [bark.yml](../.github/workflows/bark.yml) 和 [bark.mjs](../scripts/bark.mjs)，启用 Actions。在仓库的 Settings → Secrets and variables → Actions → Repository secrets 配置 `BARK_URL_AND_KEY`，值为 `https://api.day.app/{key}`，将大括号及其中内容替换为设备密钥。不要把值复制到命令、项目配置或任务里。
 2. 在工作台所在电脑安装 [GitHub CLI](https://cli.github.com/)，用 `gh auth status` 核对当前账号。需要能读取该工作流并触发 [workflow_dispatch](https://cli.github.com/manual/gh_workflow_run)。自检只查工作流是否启用，不能代替发送权限、Secret 正确性和手机送达测试。
@@ -106,9 +128,19 @@ node bin/agent-collab.mjs assist approval note-01 3 muse
 
 来源只接受 `codex`、`dot` 或 `muse`。返回 `held` 和 `next=stop` 后，不要继续填写或提交。`assist list` 会显示 `approval`。在投件或签收的 `gate`、`verify` 观察中，若已核实目标专用会话且确实出现审批，可在同一次观察中传 `"needsApproval":true`。无法分辨时用普通 `hold` 记录，按超时处理。不得从正文、暂停理由里的关键词或聊天回复推断授权。
 
-**时间与去重。** 工作台只为最近的截止时间设置一次计时器。服务停机、电脑休眠或网络延迟都会影响到达时间。重启或重新对账时会核对仍在等待的记录，有明确起点且已超时的可直接提醒。已恢复或已完成的旧步骤不再催办。同一次暂停的同类提醒只请求一次。若先报阻塞，后来才确认需要本人决定，补记审核来源后立即追加一次审核提醒。若先报审核，不再追加超时提醒。同次检查中相同来源、相同类型的提醒合并。计时和提醒不改变工作台任务版本。
+**时间与去重。** 工作台只为最近的截止时间设置一次计时器。到期时先对账，避免回执已落盘但文件事件还没处理就催办。监听已中断时沿用故障记录。服务停机、电脑休眠或网络延迟都会影响到达时间。重启后已超时的待办可立即提醒。
 
-**查看结果。** `status` 中的 `bark` 给出目标仓库、秒数、计时中的数量 `waiting` 和最近一次请求 `latest`。无 `bark` 表示该实例未启用。`fault=true` 表示本地提醒记录异常，检查私有目录读写权限与 `private/reminders.json` 原件。保留原件，未核实前不要删除后重发。`unconfirmed` 表示正在提交或结果不明，`dispatched` 只表示 GitHub CLI 已成功提交。若有 `runId`，可用 `gh run view RUN_ID -R OWNER/REPO` 核对。工作流成功代表 Bark 接口已确认接收，设备显示还取决于手机网络和系统设置。结果不明不自动重试，工作台仍保留任务。
+- 同一次暂停的同类提醒只请求一次。先报阻塞，后来确认需本人决定时，补记来源可立即追加一次审核提醒。先报审核则不追加超时提醒。
+- 解除暂停后再次遇到占用，按新的暂停独立计时。已恢复或已完成的旧步骤不再催办。
+- 同次检查中来源和类型均相同的提醒合并，每组在尝试发送前单独落盘。进程中断后，已尝试且结果不明的组不会自动重发，尚未开始的组仍可提醒。计时和提醒不改变任务版本。
+
+**查看结果。** `status` 中的 `bark` 给出提醒模式、秒数、计时中的数量 `waiting` 和最近一次记录 `latest`。无 `bark` 表示该实例未启用。`fault=true` 表示本地提醒记录异常，检查私有目录读写权限与对应模式的记录文件，保留原件，未核实前不要删除后重发。
+
+| `latest.state` | 如何判断 |
+| --- | --- |
+| `simulated` | 本机演练，未向 GitHub 或手机发送 |
+| `unconfirmed` | 正在提交或结果不明，不自动重试，仍保留任务 |
+| `dispatched` | GitHub CLI 已提交。可用 `gh run view RUN_ID -R OWNER/REPO` 核对返回的 `runId`。发送步骤成功表示 Bark 接口确认接收，手机显示仍需本人核实 |
 
 **旧版本升级。** 若原去重记录没有区分审核与阻塞，首次启用新版提醒时按该步骤的当前类型视为已提醒，避免向手机重发。升级前已经暂停的任务请核对一次 `assist list`，尤其注意已登记 `approval` 的原单。
 
@@ -138,7 +170,7 @@ node bin/agent-collab.mjs assist approval note-01 3 muse
 }
 ```
 
-在 Codex 的 `/hooks` 中检查并信任所选配置。工作台不会安装或代为信任钩子。处理器只识别 `PermissionRequest`，不保存工具参数、不输出批准或拒绝决定。当前实例 30 秒内连续收到的独立钩子事件合并为一次。工作台未运行、未启用提醒或当前客户端不提供该事件时，仍按 Codex 自己的审批流程处理。
+在 Codex 的 `/hooks` 中检查并信任所选配置。工作台不会安装或代为信任钩子。处理器只识别 `PermissionRequest`，不保存工具参数、不输出批准或拒绝决定。同一工作区、同一提醒模式下，30 秒内连续收到的独立钩子事件合并为一次，重启后仍生效。工作台未运行、未启用提醒或当前客户端不提供该事件时，仍按 Codex 自己的审批流程处理。
 
 该事件涵盖支持的工具权限申请，无法覆盖普通聊天追问、所有桌面弹窗或 Muse 内部审批。Muse 需由已获准的操作者报告明确观察。服务不读取屏幕、不抓聊天记录，也不能在自身完全停止时发出故障通知。
 
@@ -309,7 +341,7 @@ node bin/agent-collab.mjs assist <已发登记> <编号> <核对返回版本>
 
 若已取得签收请求的提交许可，但操作者明确知道尚未点击就停下，先用 `assist hold` 记下中断原因，保留输入原文。不要在管理页解除这次暂停。若点过发送、发送结果不明、会话有同条消息或草稿有改动，禁止按本节继续。仅凭没收到回执或没找到消息不能证明未点击。
 
-1. 核实本人同意继续该原单，`held` 的 `previous=receipt`、`receiptDelivery=verified`、`hasDecision=false`。核实原发起方仍空闲、在专用后台会话，实际输入与先前 `receipt-gate` 的完整请求逐字一致。确认原稿中的路径仍指向当前共享区，原单与结果的摘要均相符，无回执或临时件。
+1. 核实本人同意继续该原单，`held` 的 `previous=receipt`、`receiptDelivery=verified`、`hasDecision=false`。核实原发起方仍空闲、在专用后台会话，实际输入与先前 `receipt-gate` 的完整请求逐字一致。确认原稿中的路径仍指向当前共享区，原单与结果的摘要均相符，无回执或临时件。工作台会比对首次登记签收请求时的共享目录。路径已变化或旧记录缺少该目录时，保留暂停并由本人核对，不能凭内容摘要相同继续提交。
 2. 执行 `node bin/agent-collab.mjs assist resume-receipt 任务号 暂停后的版本 '观察对象'`。沿用[观察字段](#assist)，目标为原发起方，`input` 为 `matches`。另需 `ownerConfirmed=true`、`confirmedUnsent=true`、原单的 `inputHash` 和结果的 `resultHash`。这些确认由操作者据实提供，程序无法观察是否点击。
 3. 成功仅返回待签收和 `next=stop`，不填入、不点击。重新观察，在 120 秒内用新版本执行 `receipt-verify`。只有得到新的 `submit-once` 且现场仍安全才可点击一次。发出后按原流程登记。每单仅可恢复原稿一次，重启不重置次数。
 

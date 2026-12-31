@@ -6,22 +6,25 @@ import type { Board, Role } from '../shared/model.ts'
 import type { EventEmitter } from 'node:events'
 import type { Check } from './preflight.ts'
 
-type BoardEvents = EventEmitter & { state(): Board }
-export type BarkConfig = { repo: string; seconds: number }
+type BoardEvents = EventEmitter & { state(): Board; reconcile(): void }
+export type BarkConfig = { seconds: number } & (
+  { dryRun: true; repo?: never } | { dryRun?: false; repo: string }
+)
 type Source = Role | 'codex' | 'workspace'
 type Notice = { kind: 'review' | 'blocked'; source: Source }
-type Delivery = Notice & { at: number; state: 'unconfirmed' | 'dispatched'; runId?: string }
-type RecordBook = { seen: string[]; issueSince?: number; latest?: Delivery }
+type Delivery = Notice & { at: number; state: 'unconfirmed' | 'dispatched' | 'simulated'; runId?: string }
+type RecordBook = { seen: string[]; issueSince?: number; lastHook?: number; latest?: Delivery }
 type Candidate = Notice & { key: string; due: number }
 export type Dispatch = (repo: string, notice: Notice) => Promise<string | undefined>
 
-export function barkConfig(repo?: string, threshold?: string): BarkConfig | undefined {
-  if (!repo && threshold === undefined) return
-  if (!repo || !/^[\w-]+\/[\w.-]+$/.test(repo) || /\/\.{1,2}$/.test(repo))
-    throw new Error('请用 --bark OWNER/REPO 指定你有权限的 GitHub 仓库')
+export function barkConfig(repo?: string, threshold?: string, dryRun = false): BarkConfig | undefined {
+  if (!dryRun && !repo && threshold === undefined) return
   const seconds = threshold ?? '180'
   if (!/^[1-9]\d*$/.test(seconds) || !Number.isSafeInteger(Number(seconds)) || Number(seconds) > 2147483)
     throw new Error('--blocked-after 请填 1 至 2147483 的整数秒数')
+  if (dryRun) return { dryRun, seconds: Number(seconds) }
+  if (!repo || !/^[\w-]+\/[\w.-]+$/.test(repo) || /\/\.{1,2}$/.test(repo))
+    throw new Error('请用 --bark OWNER/REPO 指定你有权限的 GitHub 仓库')
   return { repo, seconds: Number(seconds) }
 }
 
@@ -31,6 +34,7 @@ const gh = execa({ timeout: 15000, stdin: 'ignore', windowsHide: true,
   env: { GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GH_HOST: 'github.com' } })
 
 export async function checkBark(cfg: BarkConfig): Promise<Check> {
+  if (cfg.dryRun) return { name: 'bark', ok: true, message: '本地提醒演练，不连接 GitHub 或 Bark' }
   try {
     const { stdout } = await gh('gh', ['api', 'repos/' + cfg.repo + '/actions/workflows/bark.yml', '--jq', '.state'])
     if (stdout === 'active') return { name: 'bark', ok: true, message: 'Bark 工作流已启用，未试发' }
@@ -79,11 +83,10 @@ export class Reminders {
   #closed = false
   #fault = false
   #waiting = 0
-  #lastHook?: number
 
   constructor(home: string, config: BarkConfig, send: Dispatch = dispatch) {
     this.config = config
-    this.#file = join(home, 'private', 'reminders.json')
+    this.#file = join(home, 'private', config.dryRun ? 'reminders.dry-run.json' : 'reminders.json')
     this.#send = send
     try {
       const st = lstatSync(this.#file, { throwIfNoEntry: false })
@@ -91,7 +94,8 @@ export class Reminders {
       if (!st.isFile() || st.nlink !== 1) throw new Error()
       const data = JSON.parse(readFileSync(this.#file, 'utf8'))
       if (!Array.isArray(data.seen) || data.seen.some((v: unknown) => typeof v !== 'string') ||
-          (data.issueSince !== undefined && !Number.isSafeInteger(data.issueSince))) throw new Error()
+          (data.issueSince !== undefined && !Number.isSafeInteger(data.issueSince)) ||
+          (data.lastHook !== undefined && !Number.isSafeInteger(data.lastHook))) throw new Error()
       this.#book = data
     } catch {
       this.#fault = true
@@ -118,9 +122,9 @@ export class Reminders {
   }
 
   #notify(notice: Notice) {
-    const latest: Delivery = { ...notice, at: Date.now(), state: 'unconfirmed' }
+    const latest: Delivery = { ...notice, at: Date.now(), state: this.config.dryRun ? 'simulated' : 'unconfirmed' }
     this.#book.latest = latest
-    if (!this.#save()) return
+    if (!this.#save() || this.config.dryRun) return
     void this.#send(this.config.repo, notice).then((runId) => {
       if (this.#closed || this.#fault || this.#book.latest !== latest) return
       latest.state = 'dispatched'
@@ -134,8 +138,9 @@ export class Reminders {
   permission() {
     if (this.#closed || this.#fault) return
     const now = Date.now()
-    if (this.#lastHook !== undefined && now - this.#lastHook < 30000) return
-    this.#lastHook = now
+    const last = this.#book.lastHook
+    if (last !== undefined && now >= last && now - last < 30000) return
+    this.#book.lastHook = now
     this.#notify({ kind: 'review', source: 'codex' })
   }
 
@@ -150,6 +155,12 @@ export class Reminders {
     this.update(this.#service.state())
   }
 
+  #deadline = () => {
+    // A timer can run before the native event for an already published receipt.
+    // Only deadlines request a scan. The reconciled event then reads the new state.
+    if (!this.#closed && !this.#fault) this.#service?.reconcile()
+  }
+
   update(board: Board) {
     if (this.#closed || this.#fault) return
     clearTimeout(this.#timer)
@@ -158,7 +169,7 @@ export class Reminders {
     const items = candidates(board, this.config.seconds, this.#book, now)
     const sent = new Set(this.#book.seen)
     this.#book.seen = []
-    const due = new Map<string, Notice>()
+    const due = new Map<string, { notice: Notice; keys: string[] }>()
     let next = Infinity
     this.#waiting = 0
     for (const { key: step, kind, source, due: at } of items) {
@@ -174,16 +185,21 @@ export class Reminders {
         next = Math.min(next, at)
         continue
       }
-      this.#book.seen.push(key)
-      due.set(kind + ':' + source, { kind, source })
+      const group = kind + ':' + source
+      const batch = due.get(group)
+      if (batch) batch.keys.push(key)
+      else due.set(group, { notice: { kind, source }, keys: [key] })
     }
     if (due.size) {
-      for (const notice of due.values()) {
-        if (!this.#fault) this.#notify(notice)
+      // A crash while sending one group must not silence the remaining groups.
+      for (const { notice, keys } of due.values()) {
+        if (this.#fault || this.#closed) break
+        this.#book.seen.push(...keys)
+        this.#notify(notice)
       }
     } else if (before !== JSON.stringify(this.#book)) this.#save()
     if (Number.isFinite(next)) {
-      this.#timer = setTimeout(this.#refresh, Math.min(2147483647, next - now))
+      this.#timer = setTimeout(this.#deadline, Math.min(2147483647, next - now))
       this.#timer.unref()
     }
   }

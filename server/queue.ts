@@ -166,28 +166,30 @@ export class Queue {
       return true
     }
   }
-  #stopUnsafeDelivery() {
+  #stopUnsafeDelivery(verifiedId?: string) {
     const armed = this.#armed
-    if (!armed) return
-    const row = this.#db.get(armed.id)
+    const id = verifiedId ?? armed?.id
+    if (!id) return
+    const row = this.#db.get(id)
+    const receiptStage = verifiedId ? 'verified' : 'review'
     // Recording an early receipt itself bumps the version. Check for an
     // incident before dropping the guard if the same step is still pending.
     if (
       !row ||
       (row.task.status !== 'review' &&
-        !(row.task.status === 'receipt' && row.task.receiptDelivery === 'review'))
+        !(row.task.status === 'receipt' && row.task.receiptDelivery === receiptStage))
     ) {
       this.#armed = undefined
       return
     }
     // File errors are transient scan results. A later clean scan must not
     // restore a pending click, even when the offending file has disappeared.
-    const text = this.#blocked(armed.id)
+    const text = this.#blocked(id)
       ? '登记后发现工作区或本单文件异常，请先核对原件和会话'
-      : this.#writeInProgress(armed.id)
+      : this.#writeInProgress(id)
         ? '登记后发现同号文件正在写入或状态不明，禁止重投'
         : ''
-    if (text || row.task.version !== armed.version) this.#armed = undefined
+    if (text || row.task.version !== armed?.version) this.#armed = undefined
     if (text) this.#hold(row, text)
   }
   #assist(data: Record<string, unknown>, listening: boolean) {
@@ -264,6 +266,9 @@ export class Queue {
       if (!recheck) return this.#action({ ...data, action: 'resume' })
       requireState(observed.confirmedUnsent === true, '须确认从未点击提交且原会话没有对应消息')
       requireState(observed.resultHash === t.resultHash, '请核对原单结果摘要')
+      // Input and result hashes survive a move, but the draft names an absolute path.
+      requireState(row.receiptFolder === directoryKey(this.exchange.folder),
+        '签收原稿的共享目录已变化或无法核实，请保留原单并核对原会话')
       requireState(!this.#writeInProgress(id), '同号文件正在写入或状态不明，禁止继续')
     }
     if (failed) return this.#hold(row, failed[1])
@@ -271,11 +276,11 @@ export class Queue {
       return this.#hold(row, '同号文件正在写入或状态不明，暂停签收请求')
     if (verify) {
       this.#armed = undefined
-      if (receipt) {
-        t.receiptDelivery = 'verified'
-        return this.#record(row, '已核对发起端与签收指令，尚未确认是否发送')
-      }
-      return this.#record(row, '已核对后台会话和指令全文，尚未确认是否发送')
+      if (receipt) t.receiptDelivery = 'verified'
+      this.#record(row, receipt
+        ? '已核对发起端与签收指令，尚未确认是否发送'
+        : '已核对后台会话和指令全文，尚未确认是否发送')
+      return id
     }
     if (receipt) {
       if (recheck) {
@@ -285,6 +290,8 @@ export class Queue {
         t.previous = null
         t.status = 'receipt'
         t.reason = ''
+      } else {
+        row.receiptFolder = directoryKey(this.exchange.folder)
       }
       t.receiptDelivery = 'review'
       this.#record(row, recheck
@@ -566,6 +573,7 @@ export class Queue {
     const data = object(value)
     this.scan()
     if (data.op === 'scan') return
+    let verified: string | void = undefined
     if (data.op === 'pause') {
       const flags = this.#db.settings()
       requireState(data.revision === flags.revision, '工作区已更新，请核对后重试')
@@ -574,7 +582,7 @@ export class Queue {
     } else if (data.op === 'create') {
       this.#add(taskId(data.id), data, '通过本机工作台创建任务')
     } else if (data.op === 'assist') {
-      this.#assist(data, listening)
+      verified = this.#assist(data, listening)
     } else if (data.op === 'action') {
       if (
         data.action === 'resume-unstarted' ||
@@ -587,5 +595,8 @@ export class Queue {
       this.#action(data)
     } else throw new Invalid('未识别的操作')
     this.scan()
+    // A writer can start during the final scan after verify consumed the gate.
+    // Check only before returning permission. Later writes may follow a real click.
+    if (verified) this.#stopUnsafeDelivery(verified)
   }
 }

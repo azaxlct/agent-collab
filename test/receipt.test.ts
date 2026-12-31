@@ -42,16 +42,28 @@ function setup(t: TestContext) {
     q.command({ id, version: task().version, ...data }, true)
     return task()
   }
-  const reopen = (whileStopped?: () => void) => {
+  const reopen = (whileStopped?: () => void, exchange?: string) => {
     q.close()
     whileStopped?.()
-    q = new Queue(root, () => now)
+    q = new Queue(root, () => now, exchange)
     q.scan()
   }
   return {
     task,
     board,
     reopen,
+    issue,
+    beforeFinalScan(write: () => void) {
+      const list = q.exchange.list.bind(q.exchange)
+      let scans = 0
+      q.exchange.list = () => {
+        if (++scans === 2) {
+          q.exchange.list = list
+          write()
+        }
+        return list()
+      }
+    },
     advance(ms: number) {
       now += ms
     },
@@ -161,6 +173,25 @@ test('签收命令只提示原发起方，核对与确认已发送各一次，�
     await app.close()
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('签收原稿绑定首次登记时的共享区，迁移后同号同内容也不能向旧位置提交', (t) => {
+  const f = setup(t)
+  f.result()
+  const original = f.board().folder
+  const moved = original + '-moved'
+  f.reopen(() => renameSync(original, moved), moved)
+  const { inputHash, resultHash } = f.gate()
+  const proof = { ...matches, inputHash, resultHash, ownerConfirmed: true, confirmedUnsent: true }
+  f.verify()
+  f.action('hold', '提交前中断')
+  f.reopen(() => renameSync(moved, original))
+  const before = f.task()
+  assert.throws(() => f.resumeReceipt(proof), /共享目录/)
+  assert.deepEqual(f.task(), before)
+  f.reopen(() => renameSync(original, moved), moved)
+  assert.equal(f.resumeReceipt(proof).receiptDelivery, 'review')
+  assert.equal(f.verify().receiptDelivery, 'verified')
 })
 
 test('点击前被打断的签收请求只允许复核原稿一次，不再填入，仍需新鲜的提交前观察', (t) => {
@@ -286,6 +317,57 @@ test('签收提交前遇到错端、切回、文本变化、重启或超时，�
     assert.throws(() => f.gate())
     assert.throws(() => f.action('receipt-sent'))
   }
+})
+
+test('核对成功到返回许可之间出现同号临时件或错件，取件、签收及原稿恢复都应持久暂停', (t) => {
+  for (const stage of ['task', 'receipt', 'resumed']) {
+    for (const suffix of ['.receipt.part', '.result.part', '.receipt.json']) {
+      const f = setup(t)
+      if (stage === 'task') {
+        f.issue({ op: 'assist', stage: 'gate', facts: { ...idle, target: 'muse' } })
+      } else {
+        f.result()
+        const { inputHash, resultHash } = f.gate()
+        if (stage === 'resumed') {
+          f.verify()
+          f.action('hold', '尚未点击')
+          f.resumeReceipt({ ...matches, inputHash, resultHash, ownerConfirmed: true, confirmedUnsent: true })
+        }
+      }
+      const file = join(f.board().folder, draft.id + suffix)
+      f.beforeFinalScan(() => writeFileSync(file, '在途或无效'))
+      const held = stage === 'task'
+        ? f.issue({ op: 'assist', stage: 'verify', facts: { ...matches, target: 'muse' } })
+        : f.verify()
+      assert.equal(held.status, 'held', stage + suffix)
+      assert.equal(held.previous, stage === 'task' ? 'review' : 'receipt')
+      renameSync(file, file + '.saved')
+      f.reopen()
+      assert.equal(f.task().status, 'held')
+    }
+  }
+})
+
+test('最终核对不干扰其他单、已生效的回执及返回许可后才开始的交付', (t) => {
+  const f = setup(t)
+  f.result()
+  f.gate()
+  const dir = f.board().folder
+  f.beforeFinalScan(() => writeFileSync(join(dir, 'Other.receipt.part'), '在途'))
+  assert.equal(f.verify().receiptDelivery, 'verified')
+  writeFileSync(join(dir, draft.id + '.receipt.part'), '已提交，正在写入')
+  f.scan()
+  assert.equal(f.action('receipt-sent').receiptDelivery, 'sent')
+
+  const other = setup(t)
+  other.result()
+  const { resultHash } = other.gate()
+  const receipt = join(other.board().folder, draft.id + '.receipt.json')
+  other.beforeFinalScan(() => {
+    writeFileSync(receipt, JSON.stringify({ resultHash, decision: 'accept', reason: '已验算' }))
+    writeFileSync(receipt.replace(/\.json$/, '.part'), '在途')
+  })
+  assert.equal(other.verify().status, 'accepted')
 })
 
 test('签收登记、提交前核对、已发三个阶段重开都不重发，离线回执仍可补收', (t) => {

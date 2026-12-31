@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import type { Board, Task } from '../shared/model.ts'
 import { barkConfig, Reminders, type Dispatch } from '../server/reminders.ts'
+import { Service } from '../server/service.ts'
 
 const repo = 'example/reminders'
 function fixture(t: TestContext, seconds = 180, fail = false) {
@@ -14,10 +15,13 @@ function fixture(t: TestContext, seconds = 180, fail = false) {
   const record = join(dir, 'private', 'reminders.json')
   t.mock.timers.enable({ apis: ['Date','setTimeout'], now: 1_000_000 })
   const board: Board = { tasks: [], problems: [], folder: 'secret', listening: true, paused: false, revision: 0 }
-  const service = Object.assign(new EventEmitter(), { state: () => board })
+  const events = new EventEmitter()
+  const service = Object.assign(events, { state: () => board, reconcile: () => events.emit('reconciled') })
   const notices: unknown[] = []
+  const recordsAtDispatch: string[] = []
   const send: Dispatch = async (owner, notice) => {
     assert.equal(owner, repo)
+    recordsAtDispatch.push(readFileSync(record, 'utf8'))
     notices.push(notice)
     if (fail) throw new Error('never log this')
     return '456'
@@ -37,7 +41,7 @@ function fixture(t: TestContext, seconds = 180, fail = false) {
       title: 'not for sharing', reason: '需要我审核', ...extra } as Task
   }
   return {
-    task, board, notices, record, service,
+    task, board, notices, record, recordsAtDispatch, service,
     report: () => current.state(),
     refresh: () => service.emit('reconciled'),
     tick: (ms: number) => t.mock.timers.tick(ms),
@@ -173,6 +177,55 @@ test('离线后补判超时，同批同来源合并，静置待办和终态不�
   assert.equal(f.notices.length, 1)
 })
 
+test('截止前已落盘的交付、回执和已排除的文件异常不因监听事件稍晚而误报', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+  const dir = mkdtempSync(join(tmpdir(), 'reminder-files-'))
+  const service = new Service(dir)
+  const notices: unknown[] = []
+  const reminders = new Reminders(dir, { repo, seconds: 180 }, async (_, notice) => {
+    notices.push(notice)
+    return 'test'
+  })
+  try {
+    await service.start()
+    reminders.start(service)
+    const id = 'note'
+    const item = service.command({ op: 'create', id, from: 'dot', title: '测试', body: '核对' }).tasks[0]
+    const prepared = service.command({ op: 'action', id, version: item.version, action: 'prepare' }).tasks[0]
+    service.command({ op: 'action', id, version: prepared.version, action: 'sent' })
+    // Keep the watcher callback pending by writing and advancing the clock synchronously.
+    t.mock.timers.tick(179999)
+    writeFileSync(item.resultFile, JSON.stringify({ inputHash: item.inputHash, result: '交付' }))
+    t.mock.timers.tick(1)
+    assert.deepEqual(notices, [])
+    const task = service.state().tasks[0]
+    assert.equal(task.status, 'receipt')
+    assert.equal(reminders.state().waiting, 1)
+    t.mock.timers.tick(179999)
+    writeFileSync(join(dir, 'exchange', id + '.receipt.json'),
+      JSON.stringify({ resultHash: task.resultHash, decision: 'accept', reason: '已核对' }))
+    t.mock.timers.tick(1)
+    assert.equal(service.state().tasks[0].status, 'accepted')
+    const invalid = join(dir, 'exchange', 'bad.task.json')
+    writeFileSync(invalid, '{')
+    assert.equal(service.command({ op: 'scan' }).problems.length, 1)
+    t.mock.timers.tick(179999)
+    rmSync(invalid)
+    t.mock.timers.tick(1)
+    assert.deepEqual(service.state().problems, [])
+    assert.equal(reminders.state().waiting, 0)
+    let rescans = 0
+    service.on('reconciled', () => rescans++)
+    t.mock.timers.tick(3600000)
+    assert.equal(rescans, 0)
+    assert.deepEqual(notices, [])
+  } finally {
+    reminders.close()
+    await service.close()
+    rmSync(dir, { force: true, recursive: true })
+  }
+})
+
 test('全局暂停不催办，监听中断和文件异常按首次发现计时，故障解除后可识别新故障', (t) => {
   const f = fixture(t, 5)
   f.board.paused = true
@@ -212,9 +265,26 @@ test('下发结果不明时保留记录，去重文件损坏后停止提醒，�
   assert.equal(f.board.tasks[0].status, 'sent')
 })
 
+test('同批不同来源之间中断，只去重已经尝试的组，未开始的组可在重启后提醒', (t) => {
+  const f = fixture(t)
+  const held = (id: string, approval: 'dot' | 'muse') =>
+    f.task('held', { id, holdInfo: { approval, version: 1, since: Date.now() } })
+  f.board.tasks = [held('first', 'dot'), held('next', 'muse'), held('also-first', 'dot')]
+  f.refresh()
+  assert.equal(f.notices.length, 2)
+  f.close()
+  // Simulate process exit at entry to the first external call.
+  writeFileSync(f.record, f.recordsAtDispatch[0])
+  f.notices.length = 0
+  f.restart()
+  f.restart()
+  assert.deepEqual(f.notices, [{ kind: 'review', source: 'muse' }])
+})
+
 test('Codex 独立权限事件只通知，连续事件合并，关闭后不再动作', (t) => {
   const f = fixture(t)
   f.permission()
+  f.restart()
   f.permission()
   assert.deepEqual(f.notices, [{ kind: 'review', source: 'codex' }])
   f.tick(30000)

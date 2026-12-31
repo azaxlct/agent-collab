@@ -108,6 +108,12 @@ export class Service extends EventEmitter {
   state() {
     return this.#snapshot
   }
+  reconcile() {
+    if (this.#closed) return
+    // Once monitoring fails, keep the fault deadline without touching the failed queue.
+    if (this.#failure) this.emit('reconciled')
+    else this.#scan()
+  }
   command(value: unknown) {
     if (this.#failure) throw new Conflict(this.#failure)
     try {

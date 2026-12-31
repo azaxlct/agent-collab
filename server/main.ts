@@ -67,7 +67,7 @@ async function checkWriter(home: string) {
   }
 }
 
-async function run(verb: string, cfg: Config, raw?: string): Promise<Report> {
+async function run(verb: string, cfg: Config, raw?: string, dryRun = false): Promise<Report> {
   const supervised = raw !== undefined
   const state = await inspect(cfg, verb === 'stop')
   if (!state.running) await checkWriter(cfg.home)
@@ -77,13 +77,14 @@ async function run(verb: string, cfg: Config, raw?: string): Promise<Report> {
     return { ok: !state.running || state.listening, ...state }
   }
 
-  const bark = barkConfig(process.env.COLLAB_BARK_REPO, process.env.COLLAB_BLOCKED_AFTER)
+  const bark = barkConfig(process.env.COLLAB_BARK_REPO, process.env.COLLAB_BLOCKED_AFTER, dryRun)
   const checks = await preflight(cfg.home, cfg.exchange)
-  if (bark) {
-    if (state.running && (bark.repo !== state.bark?.repo || bark.seconds !== state.bark.seconds))
-      checks.push({ name: 'bark', ok: false, message: '运行中的提醒配置不同，请核对原实例，按需停止再重开' })
-    else checks.push(await checkBark(bark))
-  }
+  // A plain doctor may inspect an existing instance. Starting without alerts
+  // must never silently reuse a process that sends real notifications.
+  if (state.running && (verb !== 'doctor' || bark) &&
+      (bark?.repo !== state.bark?.repo || bark?.dryRun !== state.bark?.dryRun || bark?.seconds !== state.bark?.seconds))
+    checks.push({ name: 'bark', ok: false, message: '运行中的提醒配置不同，请核对原实例，按需停止再重开' })
+  else if (bark) checks.push(await checkBark(bark))
   if (state.running) {
     const ok = matches(cfg, state) && state.listening
     checks.push({ name: 'instance', ok, message: ok ? '工作区已启动' : '原服务配置不符或监听已中断' })
@@ -120,10 +121,10 @@ async function run(verb: string, cfg: Config, raw?: string): Promise<Report> {
 
 // Wait for the child's actual post-listen response. A successful spawn alone
 // cannot tell the caller whether the workspace lock and HTTP bind succeeded.
-async function background(raw?: string) {
+async function background(raw: string | undefined, dryRun: boolean) {
   const child = execaNode(fileURLToPath(import.meta.url), ['run'], {
     detached: true, windowsHide: true, stdio: 'ignore', nodeOptions: [],
-    env: { COLLAB_CHILD: '1' }, ipcInput: raw ?? null, reject: false
+    env: { COLLAB_CHILD: '1' }, ipcInput: { raw: raw ?? null, dryRun }, reject: false
   })
   const deadline = setTimeout(() => child.kill(), 20_000)
   try {
@@ -144,8 +145,11 @@ async function output(report: Report, foreground = false, supervised = false) {
   else if (foreground && report.ok && report.url) {
     console.log('Agent Collab 本机工作台  ' + report.url)
     console.log('共享目录  ' + report.exchange)
-    if (report.bark) console.log(report.bark.fault ? '提醒记录异常，请检查 private/reminders.json' :
-      'Bark 审核提醒已启用，阻塞提醒阈值 ' + report.bark.seconds + ' 秒')
+    if (report.bark) {
+      const { dryRun, fault, seconds } = report.bark
+      const mode = dryRun ? '本地提醒演练，不外发' : 'Bark 提醒'
+      console.log(mode + (fault ? '记录异常，请检查工作区 private 目录' : '，阻塞提醒阈值 ' + seconds + ' 秒'))
+    }
     console.log(supervised ? '已核对两端本次观察，投递前仍须复查。' :
       '仅运行本机队列。后台交接前请打开并登录 Dot 和 Muse 专用页，执行 doctor --clients。')
     console.log('程序不操作浏览器。按 Ctrl+C 停止，任务会保留。')
@@ -177,13 +181,15 @@ for (const [verb, help] of Object.entries({
   if (verb !== 'stop' && verb !== 'status')
     command.option('--clients', '要求提供 Dot 和 Muse 的最新登录与后台就绪观察')
       .option('--bark <owner/repo>', '通过指定 GitHub 仓库的 bark.yml 发送提醒')
+      .option('--bark-dry-run', '仅在本机演练提醒，不调用 GitHub 或 Bark')
       .option('--blocked-after <seconds>', '阻塞提醒等待秒数，默认 180')
-  command.action(async ({ clients, bark, blockedAfter }) => {
+  command.action(async ({ clients, bark, blockedAfter, barkDryRun = false }) => {
+    if (barkDryRun && bark !== undefined) throw new Error('--bark 和 --bark-dry-run 只能选择一种')
     if (bark !== undefined) process.env.COLLAB_BARK_REPO = bark
     if (blockedAfter !== undefined) process.env.COLLAB_BLOCKED_AFTER = blockedAfter
     const cfg = config()
     const raw = clients ? await observeClients() : undefined
-    const report = verb === 'start' ? await background(raw) : await run(verb, cfg, raw)
+    const report = verb === 'start' ? await background(raw, barkDryRun) : await run(verb, cfg, raw, barkDryRun)
     await output(report, verb === 'run', clients)
   })
 }
@@ -238,8 +244,10 @@ for (const [spec, help] of Object.entries({
 
 async function main() {
   if (worker) {
-    const raw = await getOneMessage()
-    return output(await run('run', config(), typeof raw === 'string' ? raw : undefined))
+    const args = await getOneMessage() as { raw: string | null; dryRun: boolean }
+    if (typeof args?.dryRun !== 'boolean' || (args.raw !== null && typeof args.raw !== 'string'))
+      throw new Error('启动参数不完整，未启动工作台')
+    return output(await run('run', config(), args.raw ?? undefined, args.dryRun))
   }
   await cli.parseAsync()
 }

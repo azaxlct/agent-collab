@@ -14,6 +14,7 @@ export interface Entry {
   stagedReceipt?: { decision: 'accept' | 'reject'; reason: string }
   relayId?: string
   attempted?: boolean
+  receiptFolder?: string
   receiptRechecked?: boolean
   acknowledged?: boolean
   replied?: boolean
