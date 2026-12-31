@@ -253,6 +253,75 @@ test('从调用目录读取 UTF-8 请求文件，不泄漏正文，不重复创�
   assert.equal((await cli(['assist','list'])).tasks.length, 1)
 })
 
+test('按外部编号只读查轮次，收件和补件保留原进度，导出默认不带私人文本', async (t) => {
+  const { cli, root, env, bin } = fixture(t)
+  const { url } = await cli('start')
+  const file = join(root, 'request.json')
+  const context = { projectId: 'P.1', externalId: 'Item-27', attemptId: 'r1', materialVersion: 'a', round: 1, maxRounds: 2 }
+  const first = { from: 'dot', title: 'private-title', body: 'private-body', context }
+  const create = (id: string, data: object, expected = 0) => {
+    writeFileSync(file, JSON.stringify(data))
+    return cli(['assist', 'create', id, file], expected)
+  }
+  const call = (...args: string[]) => cli(['assist', ...args])
+  assert.equal((await create('first', first)).status, 'pending')
+  assert.equal((await create('duplicate', first, 1)).ok, false)
+  const observation = { target: 'muse', dedicated: true, loggedIn: true, idle: true,
+    input: 'empty', unchanged: true, background: true }
+  assert.equal((await call('gate', 'first', '1', JSON.stringify(observation))).next, 'fill-once')
+  assert.equal((await call('sent', 'first', '2')).status, 'sent')
+  for (const [index, step] of ['receive', 'claim', 'begin'].entries()) {
+    const result = await call(step, 'first', String(index + 3), 'muse', 'private-' + step)
+    assert.equal(result.next, 'stop')
+    assert.equal(result.version, index + 4)
+  }
+  assert.equal((await cli(['assist', 'begin', 'first', '5', 'muse', '重复'], 1)).ok, false)
+  const complete = await fetch(url + '/api/command', {
+    method: 'POST',
+    headers: { Origin: url, 'Content-Type': 'application/json', 'X-Collab': 'local' },
+    body: JSON.stringify({ op: 'action', id: 'first', version: 6, action: 'complete', text: 'private-result' })
+  })
+  assert.equal(complete.status, 200)
+  const supplement = 'private-note · 第二段\n\n![link](https://example.invalid/)'
+  const result = await call('request-supplement', 'first', '7', supplement)
+  assert.equal(result.status, 'returned')
+  const previous = await call('show', 'first')
+  assert.equal(previous.decision, null)
+  assert.equal(previous.nextId, null)
+  assert.equal(previous.activity.receive.actor, 'muse')
+  assert.equal(previous.activity.receive.evidence, undefined)
+  await create('second', { ...first, context: {
+    ...context, round: 2, materialVersion: 'b', kind: 'supplement', parentId: 'first',
+    parentResultHash: previous.resultHash
+  } })
+  await create('other', { ...first, context: { ...context, attemptId: 'r2' } })
+  await cli('stop')
+  await cli('start')
+  const matches = await call('find', '--external-id', 'Item-27')
+  assert.deepEqual(matches.matches.map((m: { id: string }) => m.id), ['first', 'second', 'other'])
+  const found = await call('find', '--external-id', 'Item-27', '--project-id', 'P.1', '--attempt-id', 'r1')
+  assert.equal(found.matches.length, 2)
+  assert.equal(found.matches[0].nextId, 'second')
+  assert.equal(found.matches[1].context.parentResultHash, previous.resultHash)
+  assert.deepEqual((await call('find', '--external-id', 'item-27')).matches, [])
+  const history = await call('history', 'first')
+  assert.equal(history.revision, matches.revision)
+  assert.deepEqual(history.history.map((event: { action: string }) => event.action),
+    ['create', 'prepare', 'sent', 'receive', 'claim', 'begin', 'complete', 'request-supplement'])
+  assert.deepEqual(await call('export', 'first', '--format', 'json'), history)
+  assert.doesNotMatch(JSON.stringify([matches, found, previous, history]), /private-|inputFile|prompt|resultFile/)
+  const withNotes = await call('export', 'first', '--notes')
+  assert.equal(withNotes.reason, supplement)
+  assert.equal(withNotes.history.at(-1).note, supplement)
+  assert.equal(withNotes.activity.begin.evidence, 'private-begin')
+  assert.doesNotMatch(JSON.stringify(withNotes), /private-(body|title|result)/)
+  const { stdout } = await execaNode(bin, ['assist', 'export', 'first', '--format', 'markdown', '--notes'], { env })
+  assert.match(stdout, /^# 交接记录草稿/)
+  assert.match(stdout, /private-note/)
+  assert.doesNotMatch(stdout, /private-(body|title|result)|^!\[link\]/m)
+  assert.equal((await call('show', 'first')).revision, matches.revision)
+})
+
 test('系统快捷方式能从其他目录启停同一工作区', async (t) => {
   if (!['darwin', 'win32'].includes(process.platform)) return t.skip('仅在对应桌面系统执行快捷方式')
   const { cli, env, root } = fixture(t)

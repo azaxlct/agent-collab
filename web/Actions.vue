@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
 import { X, AlertCircle, ArrowRight } from '@lucide/vue'
-import type { Action, Board, Command, Role, Task } from '../shared/model.ts'
-import { role } from './board'
+import type { Action, Board, Command, Role, Task, TaskContext } from '../shared/model.ts'
+import { hasFileProblem, role } from './board'
 
 const props = defineProps<{
   board: Board
@@ -27,6 +27,15 @@ const title = ref('')
 const body = ref('')
 const error = ref('')
 const text = ref('')
+const linked = ref(false)
+const context = ref<TaskContext>()
+const references = {
+  projectId: '项目编号',
+  externalId: '外部编号',
+  attemptId: '尝试号',
+  materialVersion: '材料版本'
+}
+const recording = computed(() => ['receive', 'claim', 'begin'].includes(mode.value))
 
 const labels: Record<Modal, [string, string, string?]> = {
   create: ['新建任务', '创建任务'],
@@ -39,6 +48,10 @@ const labels: Record<Modal, [string, string, string?]> = {
   resume: ['继续处理', '确认继续', '请先确认会话空闲且资料无误。继续只解除本条暂停，不会自动发送。'],
   hold: ['暂停任务', '确认暂停', '写下回来后要检查的事项。已经发出的消息无法撤回。'],
   sent: ['确认已发送', '确认已发送', '请核实接收方会话里确实出现了本条取件指令。此操作只记录发送状态。'],
+  receive: ['登记收件', '确认收件', '请先核实接收方已读到本单内容。确认后不能再按未发送退回。'],
+  claim: ['登记认领', '确认认领', '请先核实接收方已明确认领本单。'],
+  begin: ['登记开始处理', '确认开始处理', '请先核实接收方已开始处理本单。'],
+  'request-supplement': ['退补结果', '确认退补', '本轮将保留原结果和退补原因。下一轮补件须另行创建，不会自动投递。'],
   reset: [
     '核实未发',
     '确认未发，退回待处理',
@@ -52,36 +65,45 @@ const labels: Record<Modal, [string, string, string?]> = {
   folder: ['共享文件夹', '关闭'],
   problems: ['文件异常', '关闭']
 }
-const detail = computed(() =>
-  mode.value === 'pause' && !pauseTarget.value
-    ? ['恢复投递', '确认恢复', '解除全局暂停后仍需逐条确认。单独暂停的任务会继续保留。']
-    : labels[mode.value]
-)
+const detail = computed(() => {
+  if (mode.value === 'pause' && !pauseTarget.value)
+    return ['恢复投递', '确认恢复', '解除全局暂停后仍需逐条确认。单独暂停的任务会继续保留。']
+  if (mode.value === 'create' && target.value)
+    return target.value.status === 'returned' ? ['新建补件单', '创建补件单'] : ['新建复核单', '创建复核单']
+  return labels[mode.value]
+})
 const stale = computed(() => {
   if (mode.value === 'stop') return !!props.stopInstance && props.stopInstance !== stopTarget.value
   if (mode.value === 'pause') return props.board.revision !== atRevision.value
   const original = target.value
   if (!original) return false
-  if (
-    (props.board.paused || !props.board.listening) &&
-    ['prepare', 'sent', 'resume'].includes(mode.value)
-  )
-    return true
-  return props.board.tasks.find((t) => t.id === original.id)?.version !== original.version
+  const current = props.board.tasks.find((t) => t.id === original.id)
+  if (current?.version !== original.version || current.inputHash !== original.inputHash ||
+      current.resultHash !== original.resultHash) return true
+  if (mode.value === 'create' && props.board.tasks.some((t) => t.context?.parentId === original.id)) return true
+  return (props.board.paused || !props.board.listening || hasFileProblem(props.board, original.id)) &&
+    (recording.value || ['prepare', 'sent', 'resume', 'create', 'request-supplement'].includes(mode.value))
 })
-const needsText = computed(() => ['hold', 'accept', 'reject', 'complete', 'reset'].includes(mode.value))
+const textLabel = computed(() => {
+  if (recording.value) return '登记依据'
+  if (mode.value === 'request-supplement') return '缺少的内容和补件要求'
+  if (mode.value === 'complete') return '结果正文'
+  if (['hold', 'accept', 'reject', 'reset'].includes(mode.value)) return '原因'
+  return ''
+})
 const unavailable = computed(() => mode.value === 'stop' ? !props.stopInstance : props.locked)
 const ready = computed(
   () =>
     !unavailable.value &&
     !stale.value &&
-    (!needsText.value || !!text.value.trim()) &&
+    (!textLabel.value || !!text.value.trim()) &&
     (mode.value !== 'create' || (!!title.value.trim() && !!body.value.trim()))
 )
 const info = computed(() => ['folder', 'problems'].includes(mode.value))
 
 async function show(which: Modal, task?: Task) {
   if (dialog.value?.open || props.saving) return
+  if (which === 'create' && task && (!task.context || !task.resultHash)) return
   mode.value = which
   target.value = task
   atRevision.value = props.board.revision
@@ -91,7 +113,16 @@ async function show(which: Modal, task?: Task) {
   if (which === 'create') {
     taskId.value = 'T-' + crypto.randomUUID()
     title.value = body.value = ''
-    from.value = 'dot'
+    from.value = task?.from ?? 'dot'
+    linked.value = !!task
+    context.value = task?.context ? {
+      ...task.context,
+      round: task.context.round + 1,
+      parentId: task.id,
+      parentResultHash: task.resultHash ?? undefined,
+      kind: task.status === 'returned' ? 'supplement' : 'review',
+      materialVersion: task.status === 'returned' ? '' : task.context.materialVersion
+    } : { projectId: '', externalId: '', attemptId: '', materialVersion: '', round: 1, maxRounds: 3 }
   }
   await nextTick()
   dialog.value?.showModal()
@@ -112,13 +143,16 @@ async function submit() {
   }
   let cmd: Command
   if (mode.value === 'create') {
-    cmd = {
-      op: 'create',
+    if (!context.value) return
+    const draft = {
       id: taskId.value,
       from: from.value,
       title: title.value.trim(),
       body: body.value
     }
+    cmd = linked.value
+      ? { op: 'create-linked', ...draft, context: context.value }
+      : { op: 'create', ...draft }
   } else if (mode.value === 'pause') {
     cmd = { op: 'pause', revision: atRevision.value, paused: pauseTarget.value }
   } else if (target.value && mode.value !== 'folder' && mode.value !== 'problems') {
@@ -127,7 +161,8 @@ async function submit() {
       id: target.value.id,
       version: target.value.version,
       action: mode.value,
-      ...(needsText.value ? { text: text.value } : {})
+      ...(recording.value && { actor: target.value.to }),
+      ...(textLabel.value && { text: text.value })
     }
   } else return
   error.value = ''
@@ -158,7 +193,13 @@ async function submit() {
       </header>
       <div class="fields">
         <template v-if="mode === 'create'">
-          <fieldset>
+          <template v-if="target && context">
+            <p>外部编号 {{ context.externalId }} · 第 {{ context.round }} / {{ context.maxRounds }} 轮<br />
+              上一轮「{{ target.title }}」 · {{ target.id }}</p>
+            <p v-if="target.status === 'returned'" class="reason">退补要求 · {{ target.reason }}</p>
+          </template>
+          <p v-if="target?.status === 'returned'">沿用原方向 · {{ role[target.from] }} → {{ role[target.to] }}</p>
+          <fieldset v-else>
             <legend>交接方向</legend>
             <div class="routes">
               <label v-for="r in ['dot', 'muse'] as const" :key="r" :class="{ chosen: from === r }">
@@ -184,6 +225,32 @@ async function submit() {
               placeholder="写明范围、交付要求和停止条件"
             ></textarea>
           </label>
+          <div v-if="!target" class="link-option">
+            <input v-model="linked" id="link-task" name="linked" type="checkbox" />
+            <label for="link-task">关联外部原单，设置复核与补件轮数</label>
+          </div>
+          <fieldset v-if="linked && context">
+            <legend>关联信息（必填）</legend>
+            <p id="context-format" class="note">
+              这些编号和版本会写入共享输入文件。限 1–64 位，以英文字母或数字开头，可用点、短横线和下划线。
+              <template v-if="target?.status === 'returned'">请使用新版本，上一轮为 {{ target.context?.materialVersion }}。</template>
+            </p>
+            <div class="context-fields">
+              <template v-for="(label, key) in references" :key="key">
+                <label v-if="!target || key === 'materialVersion'" :for="key">{{ label }}
+                  <input
+                    :id="key" :name="key" v-model="context[key]" required maxlength="64"
+                    pattern="[A-Za-z0-9][A-Za-z0-9_.\-]*" aria-describedby="context-format"
+                    autocapitalize="none" autocorrect="off" spellcheck="false"
+                  />
+                </label>
+              </template>
+              <label v-if="!target" for="maxRounds">轮数上限（1–20，含首轮）
+                <input id="maxRounds" name="maxRounds" v-model="context.maxRounds" type="number"
+                  min="1" max="20" inputmode="numeric" required />
+              </label>
+            </div>
+          </fieldset>
           <p class="note">任务将保存到本机共享文件夹，等待你确认投递。请勿填写密钥或私人账号信息。</p>
         </template>
         <template v-else-if="mode === 'folder'">
@@ -210,9 +277,12 @@ async function submit() {
             }}，任务随即结束。理由为「{{ target.heldDecision.reason }}」。
           </p>
           <p v-else>{{ detail[2] }}</p>
-          <label v-if="needsText"
-            >{{ mode === 'complete' ? '结果正文' : '原因' }}
+          <p v-if="target && recording">接收方 · {{ role[target.to] }}</p>
+          <label v-if="textLabel" for="action-text"
+            >{{ textLabel }}
             <textarea
+              id="action-text"
+              name="text"
               v-model="text"
               required
               autofocus
@@ -239,7 +309,7 @@ async function submit() {
           v-if="!info"
           type="submit"
           class="primary"
-          :class="{ danger: ['cancel', 'reject', 'reset', 'stop'].includes(mode) }"
+          :class="{ danger: ['cancel', 'reject', 'reset', 'stop', 'request-supplement'].includes(mode) }"
           :disabled="!ready"
         >
           {{ saving ? (mode === 'stop' ? '停止中…' : '保存中…') : detail[1] }}

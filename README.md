@@ -6,12 +6,16 @@ Agent Collab 是一个在本机运行的文本任务工作台。Dot 和 Muse 可
 | --- | --- |
 | 在 Windows 或 macOS 上安装、自检、启停 | [快速开始](#start) · [浏览器准备](#clients) |
 | 让其他程序调工作台、创建任务或查进度 | [命令与返回值](docs/OPERATIONS.md#control) · [建单和文件协议](docs/OPERATIONS.md#files) |
+| 沿用外部编号、核对交接或导出记录 | [关联原单](docs/OPERATIONS.md#linked) · [登记进度](docs/OPERATIONS.md#progress) · [只读查询与导出](docs/OPERATIONS.md#export) |
+| 需要补充材料或反向复核 | [退补和下一轮](docs/OPERATIONS.md#rounds) |
 | 交接一份文本 | [手动操作](#first) · [委托 Codex](#delegate) · [请发起方签收](docs/OPERATIONS.md#receipt) |
 | 需要本人审核或协作长时间无进展 | [本地演练](docs/OPERATIONS.md#bark-dry-run) · [启用 Bark 提醒](docs/OPERATIONS.md#bark) · [接入 Codex 审批事件](docs/OPERATIONS.md#codex-hook) |
 | 处理占用、断线和迟到结果 | [回到原单](docs/OPERATIONS.md#return) · [异常与备份](docs/OPERATIONS.md#faults) |
 | 了解实现和限制 | [需求与开发计划](docs/DEVELOPMENT_PLAN.md) · [实验记录](docs/EXPERIMENTS.md) |
 
 **工作台自动完成**本机文件收取、编号去重、版本校验、历史保存和有效回执归档。关机期间到达的文件会在下次启动时补收。暂停的任务保留原编号和原因。
+
+**需要多轮时**，新建任务时勾选「关联外部原单」，填好项目、外部编号、尝试号、材料版本和总轮数。每轮有独立编号。收到结果后可以签收再建复核单，也可以退补并在材料备齐后新建补件单。工作台保留每轮结果，不自动续单。
 
 **向会话发送消息和作出签收决定需要指定操作者。** 本人或获准的 Codex 负责投递，发起方读回并独立决定是否接受，也可由本人在工作台裁定。启动服务默认只打开本机管理页，不会打开 Dot 或 Muse 会话、操控键鼠或自动同意结果。
 
@@ -29,6 +33,8 @@ npm run doctor
 ```
 
 自检通过后，按用途选择一种启动方式。每次启动都会重新自检。缺少依赖或页面资源时，按输出中的提示修复再启动。
+
+**从旧版升级到 v0.3.0** 时，先停止旧服务并[备份整个工作区](docs/OPERATIONS.md#faults)，更新代码后执行上面的安装、构建和自检，再按原配置启动并刷新管理页。此版本包含 [v0.2 和 v0.3](docs/DEVELOPMENT_PLAN.md#versions) 的功能。旧任务沿用原编号和摘要，不自动补写关联或进度。
 
 | 操作 | 两个平台通用的命令 |
 | --- | --- |
@@ -98,6 +104,6 @@ npm run start:background -- --bark OWNER/REPO --blocked-after 180
 
 ## 使用边界与开发
 
-v0.1.0 适合可信的单人环境。只监听本机 `127.0.0.1`，不需要公网入口、定时轮询或常驻插件。Dot 和 Muse 在线服务仍需网络。本机文件为明文，能访问本机接口或共享目录的其他程序可能读写任务。角色和摘要不能认证身份。请勿写入账号凭据、私人对话或未经授权的资料。
+工作台适合可信的单人环境。只监听本机 `127.0.0.1`，不需要公网入口、定时轮询或常驻插件。Dot 和 Muse 在线服务仍需网络。本机文件为明文，能访问本机接口或共享目录的其他程序可能读写任务。角色和摘要不能认证身份。请勿写入账号凭据、私人对话或未经授权的资料。
 
 运行 `npm run check` 执行类型检查、隔离测试和构建，不连接真实助手。命令行和脚本的依赖见[工具选型](docs/DEVELOPMENT_PLAN.md#tools)，本地中继见 [AgentKnock](vendor/agent-knock/README.md)。项目自身许可证待维护者选定，第三方代码保留原许可。仓库仅收录可公开材料，不提交工作区、聊天记录和实验原件。

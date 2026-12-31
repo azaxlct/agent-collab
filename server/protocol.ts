@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { Role, Task } from '../shared/model.ts'
+import type { Role, Task, TaskContext } from '../shared/model.ts'
 
 export class Conflict extends Error {}
 export class Invalid extends Error {}
@@ -56,20 +56,20 @@ export function parse(text: string, fields: string[]) {
   return obj
 }
 export const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-export function request(id: string, data: Record<string, unknown>) {
+export function request(id: string, data: Record<string, unknown>, context?: TaskContext) {
   const from = data.from
   if (from !== 'dot' && from !== 'muse') throw new Invalid('发起方只能是 dot 或 muse')
   const to: Role = from === 'dot' ? 'muse' : 'dot'
   const title = content(data.title, '标题', 100).trim()
   if (/[\n\r]/.test(title)) throw new Invalid('标题须为单行')
   const body = content(data.body, '任务正文')
-  const inputHash = hash({ id, from, to, title, body })
-  return { id, from: from as Role, to, title, body, inputHash }
+  const input = { id, from: from as Role, to, title, body, ...(context && { context }) }
+  return { ...input, inputHash: hash(input) }
 }
 
 export function inputText(t: Task) {
-  const { id, from, to, title, body, inputHash } = t
-  return JSON.stringify({ id, from, to, title, body, inputHash }, null, 2) + '\n'
+  const { id, from, to, title, body, context, inputHash } = t
+  return JSON.stringify({ id, from, to, title, body, context, inputHash }, null, 2) + '\n'
 }
 export function assignment(t: Task) {
   const intro = t.resumedUnstarted ? '获准继续上次明确未读写的同号任务一次。' : ''

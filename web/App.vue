@@ -7,6 +7,7 @@ import {
   CircleHelp,
   Hourglass,
   FileCheck2,
+  FileOutput,
   Archive,
   CalendarClock,
   FolderOpen,
@@ -23,7 +24,7 @@ import {
   Power
 } from '@lucide/vue'
 import type { Role, Status } from '../shared/model.ts'
-import { useBoard, role, status, when } from './board'
+import { hasFileProblem, useBoard, role, status, when } from './board'
 import Actions from './Actions.vue'
 import Detail from './Detail.vue'
 import Tray from './Tray.vue'
@@ -40,6 +41,7 @@ const bins = [
   { id: 'review', name: status.review, icon: CircleHelp },
   { id: 'sent', name: status.sent, icon: Hourglass },
   { id: 'receipt', name: status.receipt, icon: FileCheck2 },
+  { id: 'returned', name: status.returned, icon: FileOutput },
   { id: 'archive', name: '已归档', icon: Archive },
   { id: 'expired', name: status.expired, icon: CalendarClock }
 ] as const
@@ -72,7 +74,10 @@ const filtered = computed(() => {
         (active.value === 'all' || bucket(t.status) === active.value) &&
         (!from.value || t.from === from.value) &&
         (!term ||
-          [t.id, t.title, t.body, t.reason, t.result].some((v) => v?.toLowerCase().includes(term)))
+          [
+            t.id, t.title, t.body, t.reason, t.result, t.context?.externalId,
+            t.context?.projectId, t.context?.attemptId, t.context?.materialVersion
+          ].some((v) => v?.toLowerCase().includes(term)))
     )
     .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
 })
@@ -84,13 +89,11 @@ watchEffect(() => {
   }
 })
 const selected = computed(() => filtered.value.find((t) => t.id === picked.value))
-const blocked = computed(() =>
-  board.value.problems.some(
-    ({ file }) =>
-      file === '工作区' ||
-      (selected.value && file.toLowerCase().startsWith(selected.value.id.toLowerCase() + '.'))
-  )
-)
+// A filter may hide the next round. Always check the full workspace before offering to create one.
+const nextId = computed(() => {
+  const id = selected.value?.id
+  return id && board.value.tasks.find((t) => t.context?.parentId === id)?.id
+})
 
 function category(key: Filter) {
   active.value = key
@@ -190,7 +193,7 @@ async function scan() {
         <input
           v-model="query"
           type="search"
-          aria-label="搜索任务"
+          aria-label="搜索任务或外部编号"
           placeholder="搜索任务或编号"
           @input="detailOpen = false"
         />
@@ -252,16 +255,19 @@ async function scan() {
           <strong>{{ task.title }}</strong>
           <span class="excerpt">{{ task.reason || task.result || task.body }}</span>
           <span class="badge" :class="task.status">{{ status[task.status] }}</span>
+          <span v-if="task.context" class="note round">第 {{ task.context.round }} 轮</span>
         </button>
       </div>
       <Detail
         :key="selected.id"
         :task="selected"
+        :next-id="nextId"
         :paused="board.paused || !board.listening"
         :locked="locked"
-        :blocked="blocked"
+        :blocked="hasFileProblem(board, selected.id)"
         @back="detailOpen = false"
         @act="modal?.show($event, selected)"
+        @jump="changed"
       />
     </div>
   </main>

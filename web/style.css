@@ -144,7 +144,7 @@ button:disabled {
   outline: 3px solid #268dca;
   outline-offset: 2px;
 }
-input:not([type='radio']),
+input:not([type='radio'], [type='checkbox']),
 textarea {
   width: 100%;
   padding: 9px 12px;
@@ -160,7 +160,8 @@ textarea {
   max-height: 55vh;
   min-height: 76px;
 }
-input[type='radio'] {
+input[type='radio'],
+input[type='checkbox'] {
   accent-color: var(--teal);
   margin: 0;
 }
@@ -503,9 +504,13 @@ time {
   color: #963a2e;
 }
 .badge.review,
+.badge.returned,
 .badge.held {
   background: #ffedd4;
   color: #8b4d07;
+}
+.round {
+  margin-left: 9px;
 }
 
 .detail {
@@ -544,6 +549,7 @@ time {
   margin-top: 6px;
 }
 .next.review,
+.next.returned,
 .next.held {
   background: #fdf6ec;
 }
@@ -665,6 +671,23 @@ legend {
 }
 .fields textarea {
   line-height: 1.65;
+}
+.link-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.link-option label {
+  cursor: pointer;
+}
+.context-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.context-fields label {
+  min-width: 0;
 }
 fieldset {
   padding: 0;
@@ -807,6 +830,7 @@ form footer {
     margin: 0;
   }
   nav button {
+    width: auto;
     flex-shrink: 0;
     padding: 0 11px;
     min-height: 38px;

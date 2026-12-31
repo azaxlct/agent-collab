@@ -1,4 +1,4 @@
-import { Command, CommanderError } from 'commander'
+import { Command, CommanderError, Option } from 'commander'
 import { execaNode, getOneMessage, sendMessage } from 'execa'
 import manifest from '../package.json' with { type: 'json' }
 import { assist } from './assist.ts'
@@ -229,7 +229,15 @@ tasks.action(() => { tasks.help() })
 for (const [spec, help] of Object.entries({
   list: '扫描共享区并查询任务摘要',
   watch: '订阅本机队列事件',
+  'show <id>': '只读查询单条任务、处理进度及前后轮关联',
+  'history <id>': '只读查询单据与操作时间线',
+  find: '按外部编号查找各轮任务，不扫描共享区',
+  'export <id>': '向标准输出导出单据和历史草稿',
   'create <id> <file>': '从 UTF-8 JSON 文件建单，不发消息',
+  'receive <id> <version> <actor> <evidence>': '登记接收方实际收件依据',
+  'claim <id> <version> <actor> <evidence>': '登记接收方认领依据',
+  'begin <id> <version> <actor> <evidence>': '登记接收方开始处理的依据',
+  'request-supplement <id> <version> <reason>': '登记退补原因，保留结果，不发出新任务',
   'approval <id> <version> <source>': '明确需要本人审核，来源为 codex、dot 或 muse',
   'hold <id> <version> <reason>': '暂停并保留原因',
   'resume-unstarted <id> <version> <reason>': '获准后按未执行证据恢复一次',
@@ -243,6 +251,14 @@ for (const [spec, help] of Object.entries({
   'receipt-sent <id> <version>': '确认签收请求已发'
 })) {
   const command = tasks.command(spec).description(help)
+  if (command.name() === 'find') command
+    .requiredOption('--external-id <id>', '外部任务编号，区分大小写')
+    .option('--project-id <id>', '仅查指定项目')
+    .option('--attempt-id <id>', '仅查指定尝试号')
+  if (['show', 'history', 'export'].includes(command.name()))
+    command.option('--notes', '包含操作备注、处理依据和决定理由，分享前请核对内容')
+  if (command.name() === 'export')
+    command.addOption(new Option('--format <type>', '输出格式').choices(['json', 'markdown']).default('json'))
   command.action(async () => {
     const cfg = config()
     // inspect may change cwd for a short Unix socket path.
@@ -250,8 +266,8 @@ for (const [spec, help] of Object.entries({
     if (command.name() === 'create') args[1] = resolve(args[1])
     const state = await inspect(cfg)
     if (!state.running || !matchesExplicit(cfg, state)) throw new Error('请先用 status 核对工作区、端口和共享目录')
-    const data = await assist([command.name(), ...args], Number(new URL(state.url).port))
-    console.log(JSON.stringify(data))
+    const data = await assist([command.name(), ...args], Number(new URL(state.url).port), command.opts())
+    console.log(data && 'markdown' in data ? data.markdown : JSON.stringify(data))
   })
 }
 

@@ -8,6 +8,7 @@ export const status: Record<Status, string> = {
   review: '待核对',
   sent: '等待结果',
   receipt: '待签收',
+  returned: '已退补',
   accepted: '已签收',
   rejected: '已拒收',
   cancelled: '已撤回',
@@ -23,6 +24,11 @@ export function when(ms: number, short = false) {
       ? ''
       : (short ? '' : d.getFullYear() + '/') + pad(d.getMonth() + 1) + '/' + pad(d.getDate()) + ' '
   return date + pad(d.getHours()) + ':' + pad(d.getMinutes())
+}
+
+export function hasFileProblem(board: Board, id: string) {
+  const prefix = id.toLowerCase() + '.'
+  return board.problems.some(({ file }) => file === '工作区' || file.toLowerCase().startsWith(prefix))
 }
 
 export function useBoard() {

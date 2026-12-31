@@ -1,6 +1,7 @@
 import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
-import type { ApprovalSource, Board, Status, Task } from '../shared/model.ts'
+import type { ApprovalSource, Board, Role, Status, Task, TaskContext } from '../shared/model.ts'
+import { checkParent, sameAttempt, validateDraft } from './context.ts'
 import { directoryKey, Exchange, requirePortableId } from './files.ts'
 import { Journal, type Entry } from './journal.ts'
 import {
@@ -54,7 +55,8 @@ export class Queue {
   close() {
     this.#db.close()
   }
-  #record(row: Entry, message: string, at = this.#now()) {
+  #record(row: Entry, message: string, at = this.#now(),
+    event: Pick<Task['history'][number], 'action' | 'source'> = {}) {
     const t = row.task
     // A late result or staged decision can change a held task's version.
     // Keep the original hold until it ends, including on legacy records.
@@ -62,11 +64,18 @@ export class Queue {
     else delete t.holdInfo
     t.updatedAt = at
     t.version++
-    t.history.push({ at: t.updatedAt, message })
+    t.history.push({ at: t.updatedAt, message, ...event })
     this.#db.save(row)
   }
-  #add(id: string, data: Record<string, unknown>, source: string) {
-    const base = request(id, data),
+  #checkParent(context: TaskContext, from: Role) {
+    if (!context.parentId) return
+    const id = context.parentId
+    checkParent(context, from, this.#db.get(id)?.task)
+    requireState(!this.#blocked(id) && !this.#writeInProgress(id),
+      '上轮或更早的材料异常、正在写入或未核清，请先核对原单')
+  }
+  #add(id: string, data: Record<string, unknown>, source: string, context?: TaskContext) {
+    const base = request(id, data, context),
       prior = this.#db.get(id)
     if (prior) {
       requireState(
@@ -76,6 +85,16 @@ export class Queue {
       return
     }
     requirePortableId(id)
+    if (context) {
+      // The workspace has one synchronous writer. Reuse its durable records
+      // instead of a second mapping that could be lost on restart.
+      const duplicate = this.#db.load().find(({ task: { context: c } }) =>
+        c && sameAttempt(c, context) && c.round === context.round)
+      if (duplicate) throw new Conflict('本轮已有任务，请核对原编号 ' + duplicate.task.id)
+      if (context.round > 1) requireState(!this.#db.settings().paused, '工作区已暂停，不能创建下一轮')
+      requireState(!this.#blocked(id) && !this.#writeInProgress(id), '存在同号文件或工作区异常，请先核对')
+      this.#checkParent(context, base.from)
+    }
     const now = this.#now()
     const path = join(this.exchange.folder, id)
     requireState(!existsSync(path + '.input.json'), '已有输入原件但缺少对应任务，请先核对工作区备份')
@@ -144,7 +163,7 @@ export class Queue {
     t.status = 'held'
     const since = this.#now()
     t.holdInfo = { version: t.version + 1, since, ...(approval && { approval }) }
-    this.#record(row, '已暂停 · ' + t.reason, since)
+    this.#record(row, '已暂停 · ' + t.reason, since, approval ? { source: approval } : {})
   }
   #approval(row: Entry, source: unknown) {
     if (source !== 'codex' && source !== 'dot' && source !== 'muse')
@@ -156,7 +175,7 @@ export class Queue {
     if (hold.approval === source) return
     requireState(!hold.approval, '已有其他审核来源，请核对原任务')
     hold.approval = source
-    this.#record(row, message)
+    this.#record(row, message, this.#now(), { source })
   }
   #writeInProgress(id: string) {
     try {
@@ -316,15 +335,36 @@ export class Queue {
       action = data.action
     requireState(t.version === data.version, '任务已更新，请先核对最新状态')
     const blocked = this.#blocked(id)
+    const progress = action === 'receive' || action === 'claim' || action === 'begin'
+    const extension = progress || action === 'request-supplement'
     if (!['hold', 'approval', 'cancel'].includes(String(action)))
       requireState(!blocked, '存在文件或记录异常，请先核对原件并重新扫描')
-    if (['prepare', 'sent', 'receipt-sent', 'resume', 'resume-unstarted'].includes(String(action)))
+    if (extension || ['prepare', 'sent', 'receipt-sent', 'resume', 'resume-unstarted'].includes(String(action)))
       requireState(!this.#db.settings().paused, '工作区已暂停，请先恢复工作区')
     // A normal in-flight write may follow an actual send. Keep sent and
     // receipt-sent available for recording what has already happened.
-    if (['resume', 'resume-unstarted', 'reset', 'complete', 'accept', 'reject'].includes(String(action)))
+    if (extension || ['resume', 'resume-unstarted', 'reset', 'complete', 'accept', 'reject'].includes(String(action)))
       requireState(!this.#writeInProgress(id), '同号文件正在写入或状态不明，请先核对原件')
+    if (progress) {
+      requireState(t.status === 'sent' && data.actor === t.to, '仅可为已发任务的接收方登记进度')
+      const facts = t.activity ??= {}
+      const expected = !facts.receive ? 'receive' : !facts.claim ? 'claim' : !facts.begin ? 'begin' : null
+      requireState(action === expected, '请按收件、认领、开始处理的顺序登记，不要重复确认')
+      const evidence = content(data.text, '进度依据', 500)
+      const at = this.#now()
+      facts[action] = { actor: t.to, at, evidence }
+      const message = { receive: '已确认收件', claim: '已认领任务', begin: '已开始处理' }[action]
+      return this.#record(row, message + ' · ' + evidence, at, { action })
+    }
     switch (action) {
+      case 'request-supplement': {
+        requireState(t.status === 'receipt' && t.resultHash && !t.receiptDelivery && !row.stagedReceipt,
+          '须有待签收的结果且没有在途签收请求')
+        requireState(t.context && t.context.round < t.context.maxRounds, '没有关联或剩余轮次，不能退补')
+        t.reason = content(data.text, '补件要求', decisionReasonLimit)
+        t.status = 'returned'
+        return this.#record(row, '已退补 · ' + t.reason, this.#now(), { action })
+      }
       case 'hold':
         return this.#hold(row, data.text)
       case 'approval':
@@ -333,7 +373,7 @@ export class Queue {
       // unsent message. Keep the original sent record and require fresh gates.
       case 'resume-unstarted': {
         requireState(
-          t.status === 'held' && t.previous === 'sent' && !t.result && !t.resumedUnstarted,
+          t.status === 'held' && t.previous === 'sent' && !t.result && !t.resumedUnstarted && !t.activity?.receive,
           '仅允许对方已明确未开始、已发送且暂停的原任务继续一次'
         )
         const evidence = content(data.text, '已核实未开始及本次授权依据', 500)
@@ -374,7 +414,7 @@ export class Queue {
         return this.#record(row, '操作者确认已发送，等待结果')
       }
       case 'reset': {
-        requireState(['review', 'sent'].includes(t.status), '当前状态不能重新排队')
+        requireState(['review', 'sent'].includes(t.status) && !t.activity?.receive, '当前状态不能重新排队')
         const note = content(data.text, '未发送的核实依据', 500)
         t.status = 'pending'
         t.reason = ''
@@ -416,6 +456,7 @@ export class Queue {
     }
     let field = input
     try {
+      if (t.context) this.#checkParent(t.context, t.from)
       const retired = t.status === 'expired' || t.status === 'cancelled'
       if (retired && row.relayId && !row.retired) {
         this.#db.relay.cancel(row.relayId, t.from)
@@ -473,6 +514,7 @@ export class Queue {
         this.#db.save(row, false)
       }
       if (row.receiptPublished || row.stagedReceipt || names.has(receipt)) {
+        requireState(t.status !== 'returned', '本轮已退补，迟到的签收不能覆盖原记录，请核对并移出冲突文件')
         const data = parse(this.exchange.read(receipt), ['resultHash', 'decision', 'reason'])
         requireState(t.resultHash && data.resultHash === t.resultHash, '结果版本不符，签收决定未合并')
         if (row.stagedReceipt) {
@@ -538,7 +580,9 @@ export class Queue {
         this.#issues.set(file, reason(e))
       }
     }
-    const rows = this.#db.load()
+    // Validate ancestors first. An issue on an earlier file must also block
+    // a descendant's delivery and receipt, even after a move or restart.
+    const rows = this.#db.load().sort((a, b) => (a.task.context?.round ?? 1) - (b.task.context?.round ?? 1))
     const known = new Set(rows.map((r) => r.task.id))
     for (const file of files) {
       if (!this.#issues.has(file) && !known.has(file.split('.')[0]))
@@ -579,13 +623,20 @@ export class Queue {
       requireState(data.revision === flags.revision, '工作区已更新，请核对后重试')
       if (typeof data.paused !== 'boolean') throw new Invalid('暂停设置错误')
       this.#db.setPause(data.paused)
-    } else if (data.op === 'create') {
-      this.#add(taskId(data.id), data, '通过本机工作台创建任务')
+    } else if (data.op === 'create' || data.op === 'create-linked') {
+      // New clients explicitly use create-linked. A pre-upgrade service
+      // would accept "create" and silently discard all association fields.
+      const { op, id, ...fields } = data
+      const draft = validateDraft(fields)
+      if (op === 'create-linked' && !draft.context) throw new Invalid('关联建单缺少上下文')
+      this.#add(taskId(id), draft, '通过本机工作台创建任务', draft.context)
     } else if (data.op === 'assist') {
       verified = this.#assist(data, listening)
     } else if (data.op === 'action') {
       if (
         data.action === 'resume-unstarted' ||
+        data.action === 'receive' || data.action === 'claim' ||
+        data.action === 'begin' || data.action === 'request-supplement' ||
         data.action === 'prepare' ||
         data.action === 'resume' ||
         data.action === 'sent' ||
