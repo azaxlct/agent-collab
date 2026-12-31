@@ -1,13 +1,24 @@
 import fs, { constants, type BigIntStats } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { isUtf8 } from 'node:buffer'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { taskId } from './protocol.ts'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { Invalid, taskId } from './protocol.ts'
 
 const maxBytes = 128 * 1024
 const suffix = /\.(task|result|receipt|input)\.json$/
 const filename = new RegExp('^[A-Za-z0-9][A-Za-z0-9_-]{0,63}' + suffix.source)
 const precise = { bigint: true } as const
+
+// 新单可跨系统搬移。旧单在原平台仍能读取，Windows 不能把这些名字当成文件打开。
+export function requirePortableId(id: string) {
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(id))
+    throw new Invalid('编号不能是 Windows 保留设备名，请加上前缀或后缀')
+}
+
+// 在自检和实际开库时使用同一规则。未创建的 Windows 路径还没有规范的盘符和目录大小写。
+export function directoryKey(path: string) {
+  return join(process.platform === 'win32' ? path.toLowerCase() : path, sep)
+}
 
 function local<T>(operation: string, fn: () => T): T {
   try {
@@ -67,6 +78,7 @@ export class Exchange {
 
   #path(name: string) {
     if (typeof name !== 'string' || !filename.test(name)) throw new Error('共享文件名不符合规则')
+    if (process.platform === 'win32') requirePortableId(name.split('.')[0])
     this.#checkRoot()
     return join(this.folder, name)
   }
@@ -76,6 +88,7 @@ export class Exchange {
   hasPendingWrite(id: string): boolean {
     return local('检查临时文件', () => {
       this.#checkRoot()
+      if (process.platform === 'win32') requirePortableId(id)
       const base = join(this.folder, taskId(id))
       return ['.result.part', '.receipt.part'].some(
         (suffix) => fs.lstatSync(base + suffix, { throwIfNoEntry: false }) !== undefined

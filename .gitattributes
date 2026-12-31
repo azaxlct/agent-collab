@@ -1,0 +1,5 @@
+* text=auto
+*.command text eol=lf
+*.mjs text eol=lf
+*.cmd text eol=crlf
+vendor/agent-knock/** text eol=lf

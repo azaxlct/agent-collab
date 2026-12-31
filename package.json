@@ -6,22 +6,34 @@
   "engines": {
     "node": ">=24.19.0 <25"
   },
+  "bin": {
+    "agent-collab": "bin/agent-collab.mjs"
+  },
   "scripts": {
-    "start": "node server/main.ts",
+    "collab": "node bin/agent-collab.mjs",
+    "start": "node bin/agent-collab.mjs run",
+    "start:background": "node bin/agent-collab.mjs start",
+    "doctor": "node bin/agent-collab.mjs doctor",
+    "status": "node bin/agent-collab.mjs status",
+    "stop": "node bin/agent-collab.mjs stop",
     "build": "vite build",
     "typecheck": "vue-tsc --noEmit",
-    "test": "node --test test/*.test.ts",
-    "check": "npm run typecheck && npm test && npm run build"
+    "test": "node --test \"test/*.test.ts\"",
+    "verify:vendor": "node scripts/verify-vendor.mjs",
+    "check": "run-s typecheck test build"
   },
   "dependencies": {
     "@lucide/vue": "^1.98.0",
     "agent-knock": "file:vendor/agent-knock",
     "chokidar": "6.0.1",
+    "commander": "15.1.0",
+    "execa": "10.2.1",
     "vue": "^3.5.29"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",
     "@vitejs/plugin-vue": "^6.0.5",
+    "npm-run-all2": "9.1.0",
     "typescript": "^5.9.3",
     "vite": "^8.0.0",
     "vue-tsc": "^3.2.0"

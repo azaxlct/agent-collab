@@ -2,7 +2,7 @@
 
 [使用入口](../README.md) · [操作手册](OPERATIONS.md) · [八轮实验和复现](EXPERIMENTS.md) · [当前能力](#mvp) · [后续计划](#later) · [工具选型](#tools)
 
-**目标是让使用者随时暂停，回来后按原编号接着处理。** 使用者在 Mac 上使用 Dot 和 Muse，工作期间无需在两个会话间来回复制消息。查看任务时应能区分是否已提交、对方是否已交付、卡在哪一步以及谁能继续。无法验证的步骤保留为未确认。
+**目标是让使用者随时暂停，回来后按原编号接着处理。** Windows 和 macOS 共用命令行。使用者通过 Dot 和 Muse 交接文本，工作期间无需在两个会话间来回复制消息。查看任务时应能区分是否已提交、对方是否已交付、卡在哪一步以及谁能继续。无法验证的步骤保留为未确认。
 
 ## 角色与产品边界
 
@@ -30,6 +30,9 @@ M0 的前五轮实验选定了共享文件、原生目录事件和有人监督�
 | M1.4 管理页 | 按编号、方向、状态或关键词找回任务。可查原件和历史，登记、暂停、回填、继续或作决定。全局暂停不清除单条暂停，继续不自动发消息。页面断线停止操作，旧窗口不得提交过期版本 | [操作与状态](OPERATIONS.md#return) · [界面](../web/App.vue) |
 | M1.5 工程检查 | `npm run check` 覆盖类型、临时工作区测试和构建。独立目录用内置浏览器核实两页并发、输入保留、暂存决定及归档。模拟时钟、合成资料和实机验证分开报告 | [隔离与实机验证](EXPERIMENTS.md#round6) |
 | M1.6 实机联调 | 两端各自发起、对方处理、原发起方验算。连续两单须核对上一单引用。跨小时暂停后原号获准恢复，重启仍能核验两单交付。采样时目标页都在后台，未验证系统全程焦点 | [双向收发](EXPERIMENTS.md#round6) · [多轮复核](EXPERIMENTS.md#round7) · [跨小时恢复](EXPERIMENTS.md#round8) |
+| M1.7 跨平台调用 | 每次启动先核对本机条件，按需核对两端。控制命令按工作区识别服务。通过文件建单，不因占用、超时或进程中断自动重发。分别验证两个系统的路径、停止、重开和保留待办 | [调用说明](OPERATIONS.md#control) · [启动检查](../test/preflight.test.ts) · [进程与调用](../test/control.test.ts) · [控制通道](../test/instance.test.ts) |
+
+[跨平台检查](../.github/workflows/check.yml)在拉取请求或手动触发时分别使用 Windows、macOS 环境安装锁定依赖，执行类型检查、隔离测试、构建与自检。只依据实际运行结果报告通过项。平台专属用例单独标记，命令行检查不涵盖真实客户端。
 
 ### 状态和文件如何保持一致
 
@@ -143,9 +146,10 @@ M0 的前五轮实验选定了共享文件、原生目录事件和有人监督�
 
 | 阶段 | 工具与候选版本 | 直接使用的能力 | 需要自己处理的部分 |
 | --- | --- | --- | --- |
-| M0 | 系统文件目录、`shasum -a 256` 或 Node.js 内置文件与摘要接口 | 受限目录、内容一致性核验 | 两端身份、读回记录、文件保留策略 |
+| M0 | 系统文件目录、Node.js 内置文件与摘要接口 | 受限目录、内容一致性核验 | 两端身份、读回记录、文件保留策略 |
 | M0、M1 | [AgentKnock v1.0.0](https://github.com/wizardfactorywithwizard-a11y/agent-knock/releases/tag/v1.0.0) · MIT | 本地 Store、SQLite、幂等请求、确认、回复与撤销。未启用 MCP 或认领租约 | 附件版本、项目授权、签收与退补。停进程前导出原编号与记录 |
 | M0、M1 | [Chokidar 6.0.1](https://github.com/paulmillr/chokidar/blob/6.0.1/README.md) | 本机文件变动通知，可选择原生后端 | 启动补扫、发布清单、完整性校验、去重、重启恢复。无轮询实验由应用核验完整性 |
+| M1 | [Commander](https://github.com/tj/commander.js)、[Execa](https://github.com/sindresorhus/execa)、[npm-run-all2](https://github.com/bcomnes/npm-run-all2)（MIT） | 命令与帮助、无 Shell 的子进程和就绪消息、串行检查。版本见[锁文件](../package-lock.json) | 工作区隔离、就绪判定、退出确认与暂停保留。升级时在两种系统复测 |
 | M1 | [Vue](https://github.com/vuejs/core)、[Vite](https://github.com/vitejs/vite)（MIT）与 [Lucide](https://github.com/lucide-icons/lucide)（ISC） | 管理页组件、图标和本地静态构建，具体版本见[锁文件](../package-lock.json) | 同源接口、断线保护和各状态下允许的操作 |
 | M0、M2 | [AgentRelay 配置参考](https://github.com/simo255/AgentRelay/blob/fac97b3eade301853dea786ddd22ff311fb17199/docs/setup.md) | 参考按助手选择独立身份的连接流程 | 只参考标准连接器接入。是否支持事件收件取决于实际客户端，避免同时运行两套中继 |
 | M0、M2 | [MCP Inspector 2.21.0](https://github.com/modelcontextprotocol/inspector/releases/tag/2.21.0) | 隔离环境检查工具发现、输入和返回 | 不代替目标产品订阅验证。关停调试进程，清理临时授权 |

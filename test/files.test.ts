@@ -5,6 +5,9 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { Exchange } from '../server/files.ts'
 
+const windows = process.platform === 'win32'
+const directoryLink = windows ? 'junction' : 'dir'
+
 function fixture(t: TestContext) {
   const root = fs.mkdtempSync(join(tmpdir(), 'exchange-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
@@ -20,8 +23,11 @@ test('保留每个字节、文件权限和原有版本，重复发布不改写�
   box.publish(name, text)
   const before = fs.statSync(path(name), { bigint: true })
   assert.equal(before.nlink, 1n)
-  assert.equal(before.mode & 0o077n, 0n)
-  assert.equal(fs.statSync(folder).mode & 0o077, 0)
+  // Windows 目录访问由 ACL 控制，stat 的 POSIX 权限位不表示 ACL。
+  if (!windows) {
+    assert.equal(before.mode & 0o077n, 0n)
+    assert.equal(fs.statSync(folder).mode & 0o077, 0)
+  }
   assert.deepEqual(fs.readFileSync(path(name)), Buffer.from(text))
   assert.equal(box.read(name), text)
   const flush = t.mock.method(fs, 'fsyncSync')
@@ -78,7 +84,7 @@ test('只列顶层四个后缀，异常编号可被发现但无法读写', (t) =
 test('允许系统父目录链接，拒绝链接根目录、非目录和运行时替换的共享目录', (t) => {
   const { root, folder, box } = fixture(t)
   const alias = join(root, 'alias')
-  fs.symlinkSync(join(root, 'project'), alias, 'dir')
+  fs.symlinkSync(join(root, 'project'), alias, directoryLink)
   assert.throws(() => new Exchange('relative'), /绝对路径/)
   assert.throws(() => new Exchange(alias + '/'), /实际目录/)
   const viaAlias = new Exchange(join(alias, 'shared'))
@@ -96,7 +102,7 @@ test('允许系统父目录链接，拒绝链接根目录、非目录和运行�
   assert.deepEqual(fs.readdirSync(folder), [])
   assert.equal(fs.readFileSync(join(original, 'a.input.json'), 'utf8'), 'old')
   fs.rmdirSync(folder)
-  fs.symlinkSync(original, folder, 'dir')
+  fs.symlinkSync(original, folder, directoryLink)
   assert.throws(() => box.read('a.input.json'), /目录已被替换/)
 })
 
@@ -104,7 +110,11 @@ test('不跟随文件链接、不把目录当成数据，也不可借相同内�
   const { root, box, path } = fixture(t)
   const external = join(root, 'outside')
   fs.writeFileSync(external, 'same')
-  fs.symlinkSync(external, path('a.input.json'))
+  if (windows) {
+    const directory = join(root, 'outside-directory')
+    fs.mkdirSync(directory)
+    fs.symlinkSync(directory, path('a.input.json'), 'junction')
+  } else fs.symlinkSync(external, path('a.input.json'))
   fs.linkSync(external, path('b.task.json'))
   fs.mkdirSync(path('c.result.json'))
   for (const name of ['a.input.json', 'b.task.json', 'c.result.json']) {
@@ -158,7 +168,7 @@ test('另一写入者在发布前抢先创建目标时，保留先到内容且�
     'linkSync',
     (tmp: string, target: string) => {
       assert.equal(fs.readFileSync(tmp, 'utf8'), 'second')
-      assert.equal(fs.statSync(tmp).mode & 0o077, 0)
+      if (!windows) assert.equal(fs.statSync(tmp).mode & 0o077, 0)
       fs.writeFileSync(target, 'first', { flag: 'wx' })
       link(tmp, target)
     },

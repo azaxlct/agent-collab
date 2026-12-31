@@ -42,14 +42,12 @@ async function readCommand(req: IncomingMessage) {
 }
 
 export async function serve(root: string, port = 47831, exchange?: string) {
-  const service = new Service(root, exchange)
+  let service: Service | undefined
   const clients = new Set<ServerResponse>()
   const ping = (res: ServerResponse) => res.write('data: refresh\n\n')
-  service.on('change', () => {
-    for (const res of clients) ping(res)
-  })
   let host = ''
   async function route(req: IncomingMessage, res: ServerResponse) {
+    if (!service || !host) return json(res, 503, { error: '服务尚未就绪' })
     const path = req.url
     const origin = req.headers.origin
     if (
@@ -103,27 +101,37 @@ export async function serve(root: string, port = 47831, exchange?: string) {
     })
   })
   try {
-    await service.start()
+    // Reserve the actual port before opening either ledger or importing inbox
+    // files. A separate preflight check cannot eliminate a concurrent bind.
     server.listen(port, '127.0.0.1')
     await once(server, 'listening')
+    const active = new Service(root, exchange)
+    service = active
+    active.on('change', () => {
+      for (const res of clients) ping(res)
+    })
+    await active.start()
     const address = server.address()
     if (!address || typeof address === 'string') throw new Error('无法确认端口')
     host = '127.0.0.1:' + address.port
     return {
       url: 'http://' + host,
-      service,
+      service: active,
       async close() {
         for (const res of clients) res.end()
         const stopped = once(server, 'close')
         server.close()
         server.closeAllConnections()
         await stopped
-        await service.close()
+        await active.close()
       }
     }
   } catch (e) {
-    if (server.listening) server.close()
-    await service.close()
+    if (server.listening) {
+      server.close()
+      server.closeAllConnections()
+    }
+    await service?.close()
     throw e
   }
 }

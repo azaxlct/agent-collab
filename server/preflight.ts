@@ -1,21 +1,24 @@
 import {
   accessSync, constants, lstatSync, readdirSync, readFileSync, realpathSync, statSync
 } from 'node:fs'
-import { dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { directoryKey } from './files.ts'
 
 export type Check = { name: string; ok: boolean; message: string }
 const { R_OK, W_OK, X_OK } = constants
 const info = (file: string) => lstatSync(file, { throwIfNoEntry: false })
 
 function checkBuild(dist: string) {
-  const html = readFileSync(join(dist, 'index.html'), 'utf8')
+  const page = join(dist, 'index.html')
+  if (!info(page)?.isFile()) return false
+  const html = readFileSync(page, 'utf8')
   const assets = Array.from(html.matchAll(/\b(?:src|href)=["'](\/assets\/[^"']+)["']/g), (m) => m[1])
   if (!assets.some((p) => p.endsWith('.js')) || !assets.some((p) => p.endsWith('.css'))) return false
   return assets.every((asset) => {
     if (!/^\/assets\/[\w-]+\.\w+$/.test(asset)) return false
     const file = join(dist, asset)
-    const stat = statSync(file)
+    const stat = lstatSync(file)
     accessSync(file, R_OK)
     return stat.isFile() && stat.size > 0
   })
@@ -27,23 +30,34 @@ function directory(path: string) {
   const current = info(path)
   if (current && !current.isDirectory()) throw new Error('共享区和私有区必须是实际目录，不能使用链接')
   let parent = path
-  while (!info(parent)) parent = dirname(parent)
+  while (!info(parent)) {
+    const next = dirname(parent)
+    if (next === parent) throw new Error('找不到工作区所在的磁盘或根目录')
+    parent = next
+  }
   if (!statSync(parent).isDirectory()) throw new Error('工作区父路径不是目录')
   accessSync(parent, (current ? R_OK : 0) | W_OK | X_OK)
-  return join(realpathSync(parent), relative(parent, path), sep)
+  return directoryKey(join(realpathSync.native(parent), relative(parent, path)))
 }
 
 async function checkWorkspace(home: string, exchange: string) {
   const storage = join(home, 'private')
-  const a = directory(storage), b = directory(exchange)
-  if (a.startsWith(b) || b.startsWith(a)) throw new Error('私有目录与共享目录不得重叠')
+  const privatePath = directory(storage), sharedPath = directory(exchange)
+  if (privatePath.startsWith(sharedPath) || sharedPath.startsWith(privatePath))
+    throw new Error('私有目录与共享目录不得重叠')
 
   const app = join(storage, 'tasks.sqlite'), relay = join(storage, 'relay.sqlite')
-  for (const path of [join(storage, 'owner.sqlite'), app, relay]) {
-    const file = info(path)
-    if (!file) continue
-    if (!file.isFile() || file.nlink !== 1) throw new Error('数据库必须是独立普通文件')
-    accessSync(path, R_OK | W_OK)
+  let pending = false
+  for (const base of [join(storage, 'owner.sqlite'), app, relay]) {
+    for (const suffix of ['', '-wal', '-journal', '-shm']) {
+      const path = base + suffix
+      const file = info(path)
+      if (!file) continue
+      if (!file.isFile() || file.nlink !== 1) throw new Error('数据库及日志必须是独立普通文件')
+      accessSync(path, R_OK | W_OK)
+      if (suffix && !info(base)) throw new Error('仅余数据库辅助文件，请先恢复原工作区')
+      if (suffix === '-wal' || suffix === '-journal') pending = true
+    }
   }
   if (!!info(app) !== !!info(relay)) throw new Error('数据库不完整，请恢复同一时点的两个库')
   const files = info(exchange) ? readdirSync(exchange) : []
@@ -54,15 +68,15 @@ async function checkWorkspace(home: string, exchange: string) {
   }
 
   // immutable 不创建 WAL 辅助文件，也看不到未合并的页。不要误判崩溃后需要恢复的库。
-  if ([app, relay].some((path) => info(path + '-wal') || info(path + '-journal')))
-    return '数据库文件成对存在，检测到事务日志，启动时再核对账本'
+  if (pending) return '数据库文件成对存在，检测到事务日志，启动时再核对账本'
   const { DatabaseSync } = await import('node:sqlite')
   function inspect(file: string, sql: string) {
     const uri = pathToFileURL(file)
     uri.searchParams.set('immutable', '1')
     const db = new DatabaseSync(uri.href, { readOnly: true })
     try {
-      if (db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok') throw new Error('数据库检查未通过')
+      if (db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok')
+        throw new Error('数据库检查未通过')
       return db.prepare(sql).get()?.id
     } finally {
       db.close()

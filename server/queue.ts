@@ -1,7 +1,7 @@
-import { join, resolve, sep } from 'node:path'
+import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import type { Board, Status, Task } from '../shared/model.ts'
-import { Exchange } from './files.ts'
+import { directoryKey, Exchange, requirePortableId } from './files.ts'
 import { Journal, type Entry } from './journal.ts'
 import {
   Invalid,
@@ -37,8 +37,8 @@ export class Queue {
     this.exchange = new Exchange(exchange)
     const storage = resolve(root, 'private')
     mkdirSync(storage, { recursive: true, mode: 0o700 })
-    const sharedPath = join(realpathSync(exchange), sep)
-    const privatePath = join(realpathSync(storage), sep)
+    const sharedPath = directoryKey(realpathSync.native(exchange))
+    const privatePath = directoryKey(realpathSync.native(storage))
     requireState(
       !sharedPath.startsWith(privatePath) && !privatePath.startsWith(sharedPath),
       '共享目录与私有目录不得重叠'
@@ -71,6 +71,7 @@ export class Queue {
       )
       return
     }
+    requirePortableId(id)
     const now = this.#now()
     const path = join(this.exchange.folder, id)
     requireState(!existsSync(path + '.input.json'), '已有输入原件但缺少对应任务，请先核对工作区备份')
@@ -529,7 +530,7 @@ export class Queue {
       if (typeof data.paused !== 'boolean') throw new Invalid('暂停设置错误')
       this.#db.setPause(data.paused)
     } else if (data.op === 'create') {
-      this.#add(taskId(data.id), data, '所有者在管理页代建任务')
+      this.#add(taskId(data.id), data, '通过本机工作台创建任务')
     } else if (data.op === 'assist') {
       this.#assist(data, listening)
     } else if (data.op === 'action') {

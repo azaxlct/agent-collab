@@ -1,25 +1,218 @@
+import { Command, CommanderError } from 'commander'
+import { execaNode, getOneMessage, sendMessage } from 'execa'
+import manifest from '../package.json' with { type: 'json' }
+import { assist } from './assist.ts'
+import { once } from 'node:events'
+import { lstatSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { existsSync } from 'node:fs'
-import { serve } from './http.ts'
+import { isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { clientChecks, observeClients } from './clients.ts'
+import { inspect, manage, matches, matchesExplicit, snapshot, type Config } from './instance.ts'
+import { preflight, type Check } from './preflight.ts'
 
 process.umask(0o077)
-const [major, minor] = process.versions.node.split('.').map(Number)
-if (major !== 24 || minor < 19) throw new Error('请使用 Node.js 24.19.0 或更新的 24.x 版本')
-if (!existsSync(new URL('../dist/index.html', import.meta.url)))
-  throw new Error('请先执行 npm run build')
-const home = resolve(process.env.COLLAB_HOME || join(homedir(), 'AgentCollab'))
-const port = Number(process.env.COLLAB_PORT ?? 47831)
-if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('请指定有效端口')
-const app = await serve(home, port, process.env.COLLAB_EXCHANGE)
-console.log('Agent Collab 本机工作台  ' + app.url)
-console.log('共享目录  ' + app.service.state().folder)
-console.log('程序不操作浏览器。按 Ctrl+C 停止，任务会保留。')
-let closing = false
-async function stop() {
-  if (closing) return
-  closing = true
-  await app.close()
+const worker = process.env.COLLAB_CHILD === '1' && !!process.send && import.meta.main
+type Report = {
+  ok: boolean
+  running?: boolean
+  started?: boolean
+  url?: string
+  exchange?: string
+  error?: string
+  checks?: Check[]
 }
-process.once('SIGINT', stop)
-process.once('SIGTERM', stop)
+
+function config(): Config {
+  const home = process.env.COLLAB_HOME ?? join(homedir(), 'AgentCollab')
+  if (!isAbsolute(home)) throw new Error('COLLAB_HOME 必须是绝对路径')
+  const exchange = process.env.COLLAB_EXCHANGE ?? join(home, 'exchange')
+  if (!isAbsolute(exchange)) throw new Error('COLLAB_EXCHANGE 必须是绝对路径')
+  const value = process.env.COLLAB_PORT ?? '47831'
+  if (!/^\d+$/.test(value) || Number(value) > 65535) throw new Error('COLLAB_PORT 必须是 0 至 65535 的整数')
+  return { home: resolve(home), exchange: resolve(exchange), port: Number(value) }
+}
+
+async function portCheck(port: number): Promise<Check> {
+  const probe = createServer()
+  try {
+    probe.listen(port, '127.0.0.1')
+    await once(probe, 'listening')
+    return { name: 'port', ok: true, message: '本机端口可用' }
+  } catch {
+    return { name: 'port', ok: false, message: '端口不可用，请核对原服务或设置其他 COLLAB_PORT' }
+  } finally {
+    if (probe.listening) await new Promise<void>((done) => probe.close(() => done()))
+  }
+}
+
+// A service started by older versions may hold the lock without a control
+// socket. Never mistake that for a stopped service or try to kill it by PID.
+async function checkWriter(home: string) {
+  const file = join(home, 'private', 'owner.sqlite')
+  const st = lstatSync(file, { throwIfNoEntry: false })
+  if (!st) return
+  if (!st.isFile() || st.nlink !== 1) throw new Error('工作区锁必须是独立普通文件')
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    db.prepare('PRAGMA schema_version').get()
+  } catch {
+    throw new Error('工作区已占用或锁无法核实，请在原服务终端检查')
+  } finally {
+    db.close()
+  }
+}
+
+async function run(verb: string, cfg: Config, raw?: string): Promise<Report> {
+  const supervised = raw !== undefined
+  const state = await inspect(cfg, verb === 'stop')
+  if (!state.running) await checkWriter(cfg.home)
+  if (verb === 'status' || verb === 'stop') {
+    if (state.running && !matchesExplicit(cfg, state))
+      return { ...state, ok: false, error: '工作区实际端口或共享目录与传入配置不符' }
+    return { ok: !state.running || state.listening, ...state }
+  }
+
+  const checks = await preflight(cfg.home, cfg.exchange)
+  if (state.running) {
+    const ok = matches(cfg, state) && state.listening
+    checks.push({ name: 'instance', ok, message: ok ? '工作区已启动' : '原服务配置不符或监听已中断' })
+  } else checks.push(await portCheck(cfg.port))
+  const clients = clientChecks(raw ?? '')
+  const clientsReady = clients.every((c) => c.ok)
+  const localReady = checks.every((c) => c.ok)
+  const report = {
+    ok: localReady && (!supervised || clientsReady), ...state, checks,
+    localReady, clientsReady, clients, clientsRequired: supervised
+  }
+  if (!report.ok || verb === 'doctor') return report
+  if (state.running) {
+    if (verb === 'run' && !worker) throw new Error('该工作区已有实例，请用 status 查看')
+    return { ...report, started: false }
+  }
+
+  // Import only after reporting missing runtime dependencies and assets.
+  const { serve } = await import('./http.ts')
+  const app = await serve(cfg.home, cfg.port, cfg.exchange)
+  try {
+    if (!app.service.state().listening) throw new Error('监听未就绪，请核对工作区')
+    const stop = await manage(app, cfg.home)
+    const close = () => void stop().catch(() => { process.exitCode = 1 })
+    process.once('SIGINT', close)
+    process.once('SIGTERM', close)
+    return { ...report, ...snapshot(app), started: true }
+  } catch (error) {
+    await app.close()
+    throw error
+  }
+}
+
+// Wait for the child's actual post-listen response. A successful spawn alone
+// cannot tell the caller whether the workspace lock and HTTP bind succeeded.
+async function background(raw?: string) {
+  const child = execaNode(fileURLToPath(import.meta.url), ['run'], {
+    detached: true, windowsHide: true, stdio: 'ignore', nodeOptions: [],
+    env: { COLLAB_CHILD: '1' }, ipcInput: raw ?? null, reject: false
+  })
+  const deadline = setTimeout(() => child.kill(), 20_000)
+  try {
+    return await child.getOneMessage() as Report
+  } catch {
+    throw new Error('启动未确认，请用 status 核对原工作区')
+  } finally {
+    clearTimeout(deadline)
+    const { nodeChildProcess } = child
+    if (nodeChildProcess.connected) nodeChildProcess.disconnect()
+    nodeChildProcess.unref()
+  }
+}
+
+async function output(report: Report, foreground = false, supervised = false) {
+  if (!report.ok) process.exitCode = 1
+  if (worker) await sendMessage(report)
+  else if (foreground && report.ok && report.url) {
+    console.log('Agent Collab 本机工作台  ' + report.url)
+    console.log('共享目录  ' + report.exchange)
+    console.log(supervised ? '已核对两端本次观察，投递前仍须复查。' :
+      '仅运行本机队列。后台交接前请打开并登录 Dot 和 Muse 专用页，执行 doctor --clients。')
+    console.log('程序不操作浏览器。按 Ctrl+C 停止，任务会保留。')
+  } else console.log(JSON.stringify(report))
+}
+
+const cli = new Command('agent-collab')
+  .version(manifest.version)
+  .description('本机任务交接与签收')
+  .option('--home <path>', '工作区绝对路径')
+  .option('--exchange <path>', '共享区绝对路径')
+  .option('--port <number>', '本机端口，0 允许自动分配')
+  .exitOverride()
+  .configureOutput({ writeErr: () => {} })
+  .hook('preAction', () => {
+    const { home, exchange, port } = cli.opts()
+    if (home !== undefined) process.env.COLLAB_HOME = home
+    if (exchange !== undefined) process.env.COLLAB_EXCHANGE = exchange
+    if (port !== undefined) process.env.COLLAB_PORT = port
+  })
+
+cli.action(() => { cli.help() })
+
+for (const [verb, help] of Object.entries({
+  doctor: '仅检查环境', start: '自检并在后台启动', run: '自检并在当前终端运行',
+  status: '查询本工作区的服务状态', stop: '停止本工作区的服务并保留任务'
+})) {
+  const command = cli.command(verb).description(help)
+  if (verb !== 'stop' && verb !== 'status')
+    command.option('--clients', '要求提供 Dot 和 Muse 的最新登录与后台就绪观察')
+  command.action(async ({ clients }) => {
+    const cfg = config()
+    const raw = clients ? await observeClients() : undefined
+    const report = verb === 'start' ? await background(raw) : await run(verb, cfg, raw)
+    await output(report, verb === 'run', clients)
+  })
+}
+
+// Select the instance by workspace even when the OS chose a port. Explicit
+// configuration mismatches must not send a command to another instance.
+const tasks = cli.command('assist').description('操作正在运行的工作区，观察 JSON 可用 - 从标准输入读取')
+tasks.action(() => { tasks.help() })
+for (const [spec, help] of Object.entries({
+  list: '扫描共享区并查询任务摘要',
+  watch: '订阅本机队列事件',
+  'create <id> <file>': '从 UTF-8 JSON 文件建单，不发消息',
+  'hold <id> <version> <reason>': '暂停并保留原因',
+  'resume-unstarted <id> <version> <reason>': '获准后按未执行证据恢复一次',
+  'resume-pending <id> <version> <observation>': '获准后核对原件并恢复未投递单',
+  'gate <id> <version> <observation>': '取件前登记',
+  'verify <id> <version> <observation>': '发送取件请求前复查',
+  'sent <id> <version>': '确认取件请求已发',
+  'receipt-gate <id> <version> <observation>': '请求签收前登记',
+  'receipt-verify <id> <version> <observation>': '发送签收请求前复查',
+  'receipt-sent <id> <version>': '确认签收请求已发'
+})) {
+  const command = tasks.command(spec).description(help)
+  command.action(async () => {
+    const cfg = config()
+    // inspect may change cwd for a short Unix socket path.
+    const args = [...command.args]
+    if (command.name() === 'create') args[1] = resolve(args[1])
+    const state = await inspect(cfg)
+    if (!state.running || !matchesExplicit(cfg, state)) throw new Error('请先用 status 核对工作区、端口和共享目录')
+    const data = await assist([command.name(), ...args], Number(new URL(state.url).port))
+    console.log(JSON.stringify(data))
+  })
+}
+
+async function main() {
+  if (worker) {
+    const raw = await getOneMessage()
+    return output(await run('run', config(), typeof raw === 'string' ? raw : undefined))
+  }
+  await cli.parseAsync()
+}
+
+await main().catch(async (error) => {
+  if (error instanceof CommanderError && error.exitCode === 0) return
+  await output({ ok: false, error: error instanceof Error ? error.message : '操作未确认' })
+})

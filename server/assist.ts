@@ -1,10 +1,12 @@
 // Supervised operator only. This process never reads the desktop, controls a
 // browser, or contacts either assistant. It only talks to our local service.
 import { once } from 'node:events'
+import { lstatSync, readFileSync } from 'node:fs'
 import { get } from 'node:http'
 import { createInterface } from 'node:readline'
+import { readObservation } from './clients.ts'
 import type { Board } from '../shared/model.ts'
-import { decisionReasonLimit, parseUniqueJson, taskId } from './protocol.ts'
+import { decisionReasonLimit, parse, parseUniqueJson, taskId } from './protocol.ts'
 
 function summary({ paused, listening, problems, tasks }: Board) {
   return {
@@ -46,9 +48,8 @@ async function watch(origin: string) {
   }
 }
 
-async function main() {
-  const [verb, key, rawVersion, observation, ...extra] = process.argv.slice(2)
-  const port = Number(process.env.COLLAB_PORT ?? 47831)
+export async function assist(args: string[], port: number) {
+  const [verb, key, argument, observation, ...extra] = args
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('请指定有效的本机端口')
   const origin = 'http://127.0.0.1:' + port
   async function command(payload: object) {
@@ -64,6 +65,19 @@ async function main() {
     return data
   }
 
+  if (verb === 'create') {
+    const id = taskId(key)
+    if (!argument || observation !== undefined) throw new Error('用法：assist create <id> <file>')
+    const source = lstatSync(argument)
+    if (!source.isFile() || source.nlink !== 1 || source.size > 128 * 1024)
+      throw new Error('只接受 128 KiB 以内的独立普通文件')
+    const raw = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(argument))
+    const draft = parse(raw, ['from', 'title', 'body'])
+    const board = await command({ op: 'create', id, ...draft })
+    const item = summary(board).tasks.find((t) => t.id === id)
+    if (!item) throw new Error('建单未确认，请先核对原编号')
+    return { ...item, issues: board.problems.length }
+  }
   if (verb === 'list' && key === undefined) return summary(await command({ op: 'scan' }))
   if (verb === 'watch' && key === undefined) return watch(origin)
   const receipt = verb?.startsWith('receipt-')
@@ -78,13 +92,13 @@ async function main() {
       '用法见 docs/OPERATIONS.md。支持 list、watch、hold、resume-pending、resume-unstarted 及投件和签收的 gate、verify、sent'
     )
   const id = taskId(key),
-    version = Number(rawVersion)
+    version = Number(argument)
   if (!Number.isSafeInteger(version) || version < 1) throw new Error('需要当前任务版本')
   let payload
   if (gate || verify || resume) {
     let facts: unknown
     try {
-      facts = parseUniqueJson(observation)
+      facts = parseUniqueJson(observation === '-' ? await readObservation() : observation)
     } catch {
       facts = null
     }
@@ -119,7 +133,8 @@ async function main() {
     ...(next === 'fill-once' ? { prompt } : {})
   }
 }
-main()
+// Keep the original port-based API for existing callers.
+if (import.meta.main) assist(process.argv.slice(2), Number(process.env.COLLAB_PORT ?? 47831))
   .then((data) => console.log(JSON.stringify(data)))
   .catch((e) => {
     console.error('停止操作，先核对原任务。', e.message)

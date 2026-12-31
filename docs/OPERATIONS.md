@@ -1,40 +1,90 @@
 # 本机操作手册
 
-[首次使用](../README.md#start) · [工作区](#workspace) · [查进度](#status) · [恢复原单](#return) · [文件协议](#files) · [后台投递](#assist) · [委托签收](#receipt) · [异常与备份](#faults)
+[首次安装](../README.md#start) · [外部调用](#control) · [双端自检](#clients) · [工作区](#workspace) · [查进度](#status) · [恢复原单](#return) · [建单及文件协议](#files) · [后台投递](#assist) · [委托签收](#receipt) · [异常与备份](#faults)
+
+<a id="control"></a>
+
+## 从命令行或其他项目调用
+
+Windows 和 macOS 共用 [CLI 入口](../bin/agent-collab.mjs)。需要按[首次安装](../README.md#start)准备依赖和页面。在工作台根目录执行 `node bin/agent-collab.mjs --help` 查看参数，`node bin/agent-collab.mjs assist --help` 查看任务命令。用 npm 时可写成 `npm run collab -- status`。外部程序直接用 Node 和参数数组调用入口，便于解析输出。
+
+下例在与 `agent-collab` 同级的另一个项目里运行。PowerShell 和 macOS 终端都能使用 `$HOME`。命令提示符请换成 `%USERPROFILE%`。示例使用新的练习工作区。已有任务请换回原目录和配置。每次检查返回值，失败就先查看原因。
+
+```sh
+node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" --port 47832 doctor
+node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" --port 47832 start
+node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" status
+node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" assist list
+```
+
+用完后停止该工作区。要处理原任务时再用原配置启动。
+
+```sh
+node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" stop
+```
+
+| 命令 | 行为与判断 |
+| --- | --- |
+| `doctor` | 只读自检，不创建工作区、不收件。核对 Node.js、SQLite、依赖、构建文件、目录与账本、工作区占用及端口。端口检查会短暂尝试绑定本机地址 |
+| `start` | 在后台执行自检，通过后建立服务并等待监听就绪。成功时核对 `ok=true`、`running=true`、`listening=true` 和实际 `url`、`exchange`。本次新建返回 `started=true`，同配置重调复用原服务并返回 `started=false` |
+| `run` | 自检后前台运行。成功时显示地址与目录，按 `Ctrl+C` 或从其他终端 `stop`。已有服务时拒绝再开 |
+| `status` | 查询实例，不扫描目录。未运行时返回 `{"ok":true,"running":false}`。运行中还要核对 `paused`、`issues` 与单条状态 |
+| `stop` | 关闭本工作区的网页接口、事件流、文件监听和数据库，已停止时可重复执行。不会关闭 Dot 或 Muse，不删除任务或解除暂停 |
+| `assist` | 先核对工作区，再连接实际端口。[建单](#files)、[查询](#status)、[分步交接](#assist)各用独立命令。输出为任务摘要或操作结果，按 `status`、`version` 和 `next` 判断，不沿用启停命令的响应结构 |
+
+**返回约定。** `doctor`、`start`、`status`、`stop` 向标准输出写一个 JSON 对象。成功退出码为 0。非零退出码、无输出或无法解析时停止后续步骤，核对 `error`、`checks` 中的失败项和 `clients`。启动确认等待约 20 秒，超时或控制通道断开时先查 `status`，切勿按端口结束进程。旧版服务没有控制通道时，在原终端按 `Ctrl+C` 正常退出再升级。
+
+**检查范围。** `localReady` 表示本机启动条件，`clientsRequired` 表示本次是否要求双端就绪，`clientsReady` 表示本次观察是否全部合格。存在未合并的 SQLite 事务日志时，完整账本检查留到正式开库。只读检查不能证明 Windows 目录的所有写权限、助手的文件权限或磁盘后续写入一定成功。实际启动仍会争用端口与独占锁。已有异常按[恢复流程](#return)处理。
+
+<a id="clients"></a>
+
+### 需要会话时加 --clients
+
+`doctor`、`start`、`run` 都接受 `--clients`。普通模式允许离线收件，双端显示未核实。严格模式下，任何一端未核实都返回非零退出码，不新建服务，也不关掉已在运行的服务。启动自检只核对运行前提，不发消息、不保存登录断言、不授予投递许可。
+
+- **本人操作**时按[浏览器准备步骤](../README.md#clients)先打开并登录两端。执行 `node bin/agent-collab.mjs start --clients`，按实际情况分别回答 `y` 或 `yes`。其他回答、空输入或取消均不放行。
+- **外部程序**需自行取得已授权的现场观察。把一个 UTF-8 JSON 对象写入标准输入，5 秒内关闭输入流。字段名不能重复，总长上限 4096 个 UTF-16 码元。`checkedAt` 为实际观察时的 Unix 毫秒时间，不能在未来，核验时距今须小于 120 秒。不要在转发时刷新旧时间。
+- `dot` 和 `muse` 各自提供六个布尔值，依次是已打开 `open`、已登录正确账号 `loggedIn`、专用会话 `dedicated`、留在后台 `background`、已空闲 `idle`、实际输入为空 `empty`。两端全部为 `true` 才通过。未知可省略或填 `false`。不要传账号、会话地址、草稿、Cookie 或令牌。
+
+下面演示已使用 Execa 的外部 Node.js 项目如何接收刚完成的双端观察并启动。`entry` 传入 `bin/agent-collab.mjs` 的绝对路径，`home` 传工作区绝对路径。观察对象只来自本人或可信的观察程序。无此能力时使用交互模式。
+
+```js
+import { execaNode } from 'execa'
+
+export async function startCollab(entry, home, observation) {
+  const { exitCode, stdout } = await execaNode(entry,
+    ['--home', home, '--port', '0', 'start', '--clients'],
+    { input: JSON.stringify(observation), reject: false, timeout: 30000 })
+  const report = JSON.parse(stdout)
+  if (exitCode !== 0 || !report.ok || !report.clientsReady || !report.running || !report.listening) {
+    throw new Error(report.error ?? JSON.stringify([report.checks, report.clients]))
+  }
+  return report
+}
+```
+
+取回 `report` 后比对 `exchange` 和 `url`。同一调用方再传 `['--home', home, 'status']` 查询，或传 `['--home', home, 'stop']` 停止。外部程序只清理自己启动且负责维护的实例。`started=false` 时保留原服务。取得启动结果后客户端可能随时被占用，投递仍须做[两次现场核对](#assist)。
 
 <a id="workspace"></a>
 
 ## 确认正在使用的工作区
 
-下文命令均从 `agent-collab` 根目录执行，服务和操作命令分两个终端。准备工作见[安装并启动](../README.md#start)。同一批任务每次都要用同一组路径。已有服务时先核对它，不再起一个。
-
-| 配置 | 默认值 | 哪个进程使用 |
+| 命令行选项 | 环境变量 | 未设置时 |
 | --- | --- | --- |
-| `COLLAB_HOME` | `$HOME/AgentCollab` | 服务在此保存 `private/` 与默认共享区 |
-| `COLLAB_EXCHANGE` | `$COLLAB_HOME/exchange` | 服务收发文件的实际目录。改用其他已授权目录时传绝对路径 |
-| `COLLAB_PORT` | `47831` | 服务和操作命令都要设置。命令只靠端口找到服务 |
+| `--home` | `COLLAB_HOME` | 个人主目录下的 `AgentCollab` |
+| `--exchange` | `COLLAB_EXCHANGE` | 工作区下的 `exchange` |
+| `--port` | `COLLAB_PORT` | `47831`。传 `0` 由系统分配，启动后按 `url` 访问 |
 
-例如，另开一个只用于练习的工作区。终端一保持运行。
+选项优先于环境变量，目录用绝对路径，含空格时加双引号。工作区确定实例，`status`、`stop` 和 `assist` 会核对显式传入的端口及共享目录。`doctor`、`start` 和 `run` 也会核对未传参数时的默认值。**后文省略了全局选项**，独立工作区请在子命令前补上同一组参数。
 
-```sh
-COLLAB_HOME="$HOME/AgentCollab-Trial" COLLAB_EXCHANGE="$HOME/AgentCollab-Trial/exchange" COLLAB_PORT=47832 npm start
-```
-
-终端二使用同一端口。默认工作区请用 `47831`。若服务设为 `0` 让系统分配端口，命令要用终端打印的实际端口。
-
-```sh
-export COLLAB_PORT=47832
-node server/assist.ts list
-```
-
-核对页面「共享文件夹」与服务输出，尤其是重启、换端口和换项目之后。一个工作区只开一个实例，不共用其他工作区的共享目录。目录应位于仓库和同步盘外，使用真实目录，不能与 `private/` 重叠。配置路径不会授予助手文件权限。分别核实 Dot、Muse 能否读取指定输入和在共享区新建、改名。
+一个工作区只开一个实例。共享区放在本机真实目录，和 `private` 分离，远离仓库、网络盘和同步盘。Windows 建议使用支持硬链接的本地 NTFS 目录，检查访问控制列表，确保只有本人可读写 `private`。macOS 控制通道使用工作区内的 Unix 套接字，Windows 使用回环端口和私有目录中的实例记录。不要复制正在运行的控制文件，也不要把它们共享给助手。
 
 <a id="status"></a>
 
 ## 查进度
 
-- `node server/assist.ts list` 主动扫描共享区并输出当前摘要。扫描可能收取文件或更新状态。
-- `node server/assist.ts watch` 只读订阅。先输出当前摘要，之后收到本机刷新事件才更新。按 `Ctrl+C` 只结束观察。无输出可能只是空闲，断线也不会替你暂停任务或重发。多次变化可能合并，历史以原单「操作记录」为准。
+- `node bin/agent-collab.mjs assist list` 主动扫描共享区并输出当前摘要。扫描可能收取文件或更新状态。
+- `node bin/agent-collab.mjs assist watch` 只读订阅。先输出当前摘要，之后收到本机刷新事件才更新。按 `Ctrl+C` 只结束观察。无输出可能只是空闲，断线也不会替你暂停任务或重发。多次变化可能合并，历史以原单「操作记录」为准。
 - 核实 `listening`、全局 `paused` 和异常数 `issues`。定位 `tasks` 中的原编号 `id`，使用该单最新的 `version`。`watch` 的 `revision` 是全工作区的修订号，不能代替 `version`。摘要不显示正文、路径、暂停理由和内容摘要，详见工作台「编号与文件」及「操作记录」。
 
 <a id="return"></a>
@@ -61,7 +111,18 @@ node server/assist.ts list
 
 ## 从其他项目投件
 
-项目只需向约定目录投放一份文本任务。**建单二选一**。用页面「新建任务」会自动分配 `T-…` 编号，直接生成输入文件。需要固定编号时，把下表第一行的文件写到共享目录顶层。命令行没有 `create` 子命令。
+**建单只选一种方式。** 页面「新建任务」自动分配 `T-…` 编号。固定编号可用下列命令，或直接发布表中第一行的文件。
+
+**命令行建单。** 把下方文件协议中的第一个 JSON 对象保存为共享区外的 `request.json`，再从文件所在目录调用。路径相对于发起命令的目录。示例假设从工作台根目录操作，文件需为 UTF-8 独立普通文件。
+
+```sh
+node bin/agent-collab.mjs assist create note-01 request.json
+node bin/agent-collab.mjs assist list
+```
+
+核对返回的编号、方向、状态、版本和异常数。新任务应为 `pending`，工作台直接生成 `note-01.input.json`。同号同内容重调会返回已有进度，同号异文会报错。不需要再投 `.task.json`。仅建单不会发送聊天消息。
+
+**直接投文件。** 由调用方写好完整请求再发布，服务启动后按文件事件收取。
 
 | 文件 | 谁写 | 收到后意味着什么 |
 | --- | --- | --- |
@@ -70,11 +131,11 @@ node server/assist.ts list
 | `编号.result.json` | 接收方，或在页面回填后由工作台写 | 输入摘要和结果核对通过后，等待独立决定 |
 | `编号.receipt.json` | 发起方，或人在页面决定后由工作台写 | 对应结果版本的接受或拒绝。核对决定、理由及工作台最终状态 |
 
-原项目自行保存“原单号 ↔ 工作台编号”的对应关系。把版本、授权、脱敏材料、具体问题、交付格式和停止条件写入 `body`，不要加协议外字段。取件指令只允许读取指定的输入文件。路径、其他仓库、附件和业务权限不会随单转移。资料过大或无法脱敏时保留待办。
+原项目自行保存“原单号 ↔ 工作台编号”的对应关系。把版本、授权、脱敏材料、具体问题、交付格式和停止条件写入 `body`，不要加协议外字段。取件指令只允许读取指定的输入文件。其他目录、附件和访问权限不会随单转移。资料过大或无法脱敏时保留待办。
 
 ### 文件协议
 
-使用 UTF-8 JSON 对象，字段必须完整且唯一。编号长 1 至 64 位，只用 ASCII 字母、数字、短横线和下划线，首位为字母或数字。双向共用编号空间，不能只用大小写区分。下例的摘要是占位符。
+使用 UTF-8 JSON 对象，字段必须完整且唯一。编号长 1 至 64 位，只用 ASCII 字母、数字、短横线和下划线，首位为字母或数字。双向共用编号空间，不能只用大小写区分。新单禁用 Windows 保留设备名 `CON`、`PRN`、`AUX`、`NUL`、`COM1` 至 `COM9`、`LPT1` 至 `LPT9`（忽略大小写）。下例的摘要是占位符。
 
 1. 发起方新建 `note-01.task.json`。下例由 Dot 发起，写 `"from":"muse"` 可反向交接。编号在文件名中。工作台代建时可跳过此文件。
 
@@ -119,12 +180,12 @@ const output = { id, inputHash, result }
 | 发送前核对 | `verify` | `receipt-verify` |
 | 看到已发消息后登记 | `sent` | `receipt-sent` |
 
-按表格选择一列，替换下列尖括号中的命令名、编号、版本和观察值。例如给 `note-01` 登记取件时，命令以 `node server/assist.ts gate note-01` 开头，再传实际版本和观察对象。每一步都要看返回值和现场状态，不能整段连续执行。
+按表格选择一列，替换下列尖括号中的命令名、编号、版本和观察值。例如给 `note-01` 登记取件时，命令以 `node bin/agent-collab.mjs assist gate note-01` 开头，再传实际版本和观察对象。每一步都要看返回值和现场状态，不能整段连续执行。
 
 ```text
-node server/assist.ts <输入前登记> <编号> <当前版本> '<本次观察 JSON>'
-node server/assist.ts <发送前核对> <编号> <登记返回版本> '<重新观察 JSON>'
-node server/assist.ts <已发登记> <编号> <核对返回版本>
+node bin/agent-collab.mjs assist <输入前登记> <编号> <当前版本> '<本次观察 JSON>'
+node bin/agent-collab.mjs assist <发送前核对> <编号> <登记返回版本> '<重新观察 JSON>'
+node bin/agent-collab.mjs assist <已发登记> <编号> <核对返回版本>
 ```
 
 1. **输入前。** 先用 `list` 核对原单、方向、服务和版本。确认专用后台页、目标账号、会话标志和最后消息，核对选中标签、最近激活记录、实际输入值、忙碌状态和发送控件。不要仅凭占位文字判断是否有草稿。输入为空但对方仍在处理时也要停下。
@@ -134,6 +195,8 @@ node server/assist.ts <已发登记> <编号> <核对返回版本>
 
 ### 观察字段与暂停
 
+观察参数可传一个完整 JSON 字符串，也可传单个 `-` 并经标准输入发送 JSON 后关闭输入流。PowerShell 和外部调用优先用标准输入，避免命令行转义改变双引号。仅传下列字段，`--clients` 使用的双端观察不能替代单次投递观察。
+
 每次只传当下实际观察到的事实。下例是检测到草稿的情形，**会暂停**。不要上传草稿、会话地址或账号。重复字段含转义后同名的键会使观察无效，不能覆盖占用或本人确认。
 
 ```json
@@ -142,7 +205,7 @@ node server/assist.ts <已发登记> <编号> <核对返回版本>
 
 `target` 取 `dot` 或 `muse`。`dedicated` 表示身份和专用会话相符，`background` 表示页面在后台，`unchanged` 表示前台与最近激活记录无变化，`loggedIn`、`idle` 分别表示已登录和空闲。输入前要求 `input` 为 `empty`，发送前要求 `matches`。不能确认时不填肯定值。工作台无法防止用户恰在点击瞬间操作。
 
-需要暂停时用 `node server/assist.ts hold 任务号 当前版本 '简短原因'`。保留最后一步、未核实事项和禁止重做的动作。核实状态确为 `held`。若服务断开导致命令失败，先在原任务留阻塞记录，重连后对账。不能把无法写入的暂停记为已保存。
+需要暂停时用 `node bin/agent-collab.mjs assist hold 任务号 当前版本 "简短原因"`。保留最后一步、未核实事项和禁止重做的动作。核实状态确为 `held`。若服务断开导致命令失败，先在原任务留阻塞记录，重连后对账。不能把无法写入的暂停记为已保存。
 
 <a id="resume"></a>
 
@@ -153,7 +216,7 @@ node server/assist.ts <已发登记> <编号> <核对返回版本>
 - `ownerConfirmed` 仅在本人明确同意恢复该单时填布尔值 `true`。该值由操作者据实提供，服务不能鉴别人的身份。
 - `inputHash` 从所核对的原单 `编号.input.json` 读取，先与工作台摘要比对。不要把正文或会话地址放进命令行。
 
-执行 `node server/assist.ts resume-pending 任务号 暂停后的版本 '观察对象'`。当前状态、版本、摘要、本人确认及空闲条件均通过才退回待处理。成功时返回新版本和 `next: stop`，没有指令或发送许可。下一步仍需重新观察并从 `gate` 开始。核实未发后退回过队列的单、正在写入、已有交付、已经发过或签收中的单均不走此命令。
+执行 `node bin/agent-collab.mjs assist resume-pending 任务号 暂停后的版本 '观察对象'`。当前状态、版本、摘要、本人确认及空闲条件均通过才退回待处理。成功时返回新版本和 `next: stop`，没有指令或发送许可。下一步仍需重新观察并从 `gate` 开始。核实未发后退回过队列的单、正在写入、已有交付、已经发过或签收中的单均不走此命令。
 
 <a id="receipt"></a>
 
@@ -169,7 +232,7 @@ node server/assist.ts <已发登记> <编号> <核对返回版本>
 
 先限定轮数和允许处理的资料。上一单显示「已签收」后，核对原结果、回执中的 `resultHash` 和签收理由。由下一轮发起方用新编号写清上一单编号、对应摘要、必要的原文及这次新增的问题。继续前由操作者比对引用和原件，再按新单复查接收端是否空闲、处于后台且无草稿。原单有争议、资料不齐或接收端忙碌时，记录原因并停止外发。
 
-工作台校验每张单内的版本。跨单引用目前由操作者核对，签收不会自动建下一单。可以接受一份明确指出证据缺口的复核报告，业务状态继续按原项目记录。
+工作台校验每张单内的版本。跨单引用目前由操作者核对，签收不会自动建下一单。可以接受一份明确指出证据缺口的复核报告，后续决定由调用方另行记录。
 
 <a id="unstarted"></a>
 
@@ -177,7 +240,7 @@ node server/assist.ts <已发登记> <编号> <核对返回版本>
 
 「核实未发」只适用于消息从未发出的情况。对方是否已执行不明时，暂停并保留原号，等本人核对。
 
-已确认发出时，先登记已发送。若对方明确确认尚未开始，用 `hold` 记录原因。仅限 `held` 且 `previous=sent`、无结果或临时件，并且本人已批准此单继续一次时，执行 `node server/assist.ts resume-unstarted 任务号 暂停后的版本 '未执行证据与本次授权依据'`。只恢复至待处理，保留原消息与历史，每单最多一次。之后仍须重新核对现场并经过两次检查。不得依据文件内容自行扩大权限。Dot 若需使用本机文件命令，先确认本次仅允许指定文件的读取、临时写入和改名。其他操作仍禁止。
+已确认发出时，先登记已发送。若对方明确确认尚未开始，用 `hold` 记录原因。仅限 `held` 且 `previous=sent`、无结果或临时件，并且本人已批准此单继续一次时，执行 `node bin/agent-collab.mjs assist resume-unstarted 任务号 暂停后的版本 "未执行证据与本次授权依据"`。只恢复至待处理，保留原消息与历史，每单最多一次。之后仍须重新核对现场并经过两次检查。不得依据文件内容自行扩大权限。Dot 若需使用本机文件命令，先确认本次仅允许指定文件的读取、临时写入和改名。其他操作仍禁止。
 
 <a id="faults"></a>
 

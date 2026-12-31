@@ -58,8 +58,11 @@ test('独立服务登记后被强制中断，恢复原编号并补收到停机�
   const latest = await post({ op: 'scan' })
   const inFlight = latest.tasks.find((t) => t.id === 'arrived')!
   assert.equal(inFlight.status, 'review')
-  child.kill('SIGKILL')
-  assert.equal((await exited)[1], 'SIGKILL')
+  assert.ok(child.kill('SIGKILL'))
+  const [code, signal] = await exited
+  // Windows 强制终止进程可能只返回非零退出码，没有 POSIX 信号。
+  if (process.platform === 'win32' && !signal) assert.ok(typeof code === 'number' && code !== 0)
+  else assert.equal(signal, 'SIGKILL')
   writeFileSync(
     inFlight.resultFile,
     JSON.stringify({ inputHash: inFlight.inputHash, result: '原编号返回' })

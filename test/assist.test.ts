@@ -29,10 +29,14 @@ function temp(t: TestContext) {
   return root
 }
 function setup(t: TestContext) {
-  const root = temp(t)
+  const root = mkdtempSync(join(tmpdir(), 'collab-assist-'))
   let time = Date.now()
   let queue = new Queue(root, () => time)
-  t.after(() => queue.close())
+  t.after(() => {
+    // Windows 文件仍由 SQLite 持有时不能删除，先关闭再清理。
+    queue.close()
+    rmSync(root, { force: true, recursive: true })
+  })
   queue.command(task, true)
   const item = () => queue.board(true).tasks[0]
   function issue(stage: string, facts: unknown, version = item().version) {

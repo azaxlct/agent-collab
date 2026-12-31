@@ -1,0 +1,236 @@
+import assert from 'node:assert/strict'
+import { execa, execaNode } from 'execa'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join, resolve, relative } from 'node:path'
+import { createInterface } from 'node:readline'
+import test, { type TestContext } from 'node:test'
+import { clientChecks } from '../server/clients.ts'
+import { serve } from '../server/http.ts'
+
+const ready = { open: true, loggedIn: true, dedicated: true, background: true, idle: true, empty: true }
+const observations = (checkedAt = Date.now()) => JSON.stringify({ checkedAt, dot: ready, muse: ready })
+
+test('两端检查只接受两份近期的明确观察，不能以打开页面代替登录', () => {
+  const now = Date.now()
+  const checks = (raw: string) => clientChecks(raw, now).map((s) => s.ok)
+  assert.deepEqual(checks(observations(now)), [true, true])
+  for (const value of ['', 'null', observations(now - 120000), observations(now + 1),
+    observations(now).replace('{', '{"dot":{},')])
+    assert.deepEqual(checks(value), [false, false])
+  for (const k of Object.keys(ready)) {
+    const raw = JSON.stringify({ checkedAt: now, dot: ready, muse: { ...ready, [k]: false } })
+    assert.deepEqual(checks(raw), [true, false])
+  }
+})
+
+// The normal check sequence tests before building. Isolate the CLI and its
+// assets so missing-build and dependency cases never change the real checkout.
+function fixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'collab-control-'))
+  const home = join(root, 'long path '.repeat(10) + '中文')
+  const bin = join(root, 'bin', 'agent-collab.mjs')
+  const dist = join(root, 'dist')
+  for (const path of ['server', 'bin', 'package.json', '.nvmrc']) cpSync(path, join(root, path), { recursive: true })
+  const linkDependencies = () => symlinkSync(resolve('node_modules'), join(root, 'node_modules'),
+    process.platform === 'win32' ? 'junction' : 'dir')
+  linkDependencies()
+  mkdirSync(join(dist, 'assets'), { recursive: true })
+  writeFileSync(join(dist, 'index.html'), '<link href="/assets/a.css"><script src="/assets/a.js"></script>')
+  for (const name of ['a.css','a.js']) writeFileSync(join(dist, 'assets', name), '/* test */')
+  const env = { ...process.env, COLLAB_HOME: home, COLLAB_PORT: '0', COLLAB_EXCHANGE: join(home, 'exchange') }
+  async function cli(verb: string | string[], expected = 0, override = {}, input?: string) {
+    const args = Array.isArray(verb) ? verb : input === undefined ? [verb] : [verb, '--clients']
+    const { stdout, stderr, exitCode } = await execaNode(bin, args, {
+      cwd: tmpdir(), env: { ...env, ...override }, timeout: 15000, input: input ?? '', reject: false
+    })
+    assert.equal(exitCode, expected, stdout + stderr)
+    return JSON.parse(stdout)
+  }
+  t.after(async () => {
+    try {
+      if (!existsSync(join(root, 'node_modules'))) linkDependencies()
+      await cli('stop')
+    } finally {
+      rmSync(root, { force: true, recursive: true, maxRetries: 5 })
+    }
+  })
+  return { bin, env, home, cli, dist, root }
+}
+
+test('外部自检不落盘，双端条件不满足、依赖缺失或资源残缺均不能启动', async (t) => {
+  const { cli, home, dist, root } = fixture(t)
+  assert.equal((await cli(['--home','relative','start'], 1)).ok, false)
+  assert.equal((await cli(['--port','65536','start'], 1)).ok, false)
+  const local = await cli('doctor')
+  assert.ok(local.ok && !local.running && !local.clientsReady)
+  assert.equal((await cli('doctor', 0, {}, observations())).clientsReady, true)
+  const stale = await cli('start', 1, {}, observations(1))
+  assert.ok(!stale.ok && stale.localReady && !stale.running)
+  const raw = JSON.stringify({ checkedAt: Date.now(), dot: ready, muse: { ...ready, loggedIn: false } })
+  const blocked = await cli('start', 1, {}, raw)
+  assert.match(blocked.clients[1].message, /登录/)
+  assert.equal((await cli('start', 1, {}, '')).ok, false)
+  rmSync(join(dist, 'assets/a.js'))
+  const failed = await cli('start', 1)
+  assert.match(failed.checks.find((x: any) => x.name === 'build').message, /build/)
+  rmSync(join(root, 'node_modules'), { recursive: true })
+  const missing = await cli('doctor', 1)
+  assert.match(missing.checks.find((x: any) => x.name === 'dependencies').message, /npm ci/)
+  assert.equal(existsSync(home), false)
+})
+
+test('后台启动确认就绪，重复启动复用服务，停止只作用于目标工作区且可重开', async (t) => {
+  const { cli, home, env } = fixture(t)
+  const started = await cli('start', 0, {}, observations())
+  assert.ok(started.ok && started.running && started.started && started.clientsReady && started.listening)
+  const board = async () => (await (await fetch(started.url + '/api/state')).json()) as { folder: string }
+  assert.equal((await board()).folder, env.COLLAB_EXCHANGE)
+  const reused = await cli('start')
+  assert.equal(reused.url, started.url)
+  assert.equal(reused.started, false)
+  assert.equal((await cli('start', 1, {}, '')).running, true)
+  assert.equal((await cli('status')).url, started.url)
+  const override = { COLLAB_EXCHANGE: join(home, 'other') }
+  for (const action of ['start', 'status', 'stop'])
+    assert.equal((await cli(action, 1, override)).ok, false)
+  assert.equal(existsSync(override.COLLAB_EXCHANGE), false)
+  assert.equal((await cli('stop', 0, { COLLAB_HOME: join(home, 'other') })).running, false)
+  assert.equal((await board()).folder, env.COLLAB_EXCHANGE)
+  const inbox = env.COLLAB_EXCHANGE
+  writeFileSync(join(inbox, 'a.task.json'), JSON.stringify({ from: 'muse', title: '一', body: '二' }))
+  const result = await fetch(started.url + '/api/command', {
+    method: 'POST',
+    headers: { Origin: started.url, 'Content-Type': 'application/json', 'X-Collab': 'local' },
+    body: JSON.stringify({ op: 'action', id: 'a', version: 1, action: 'hold', text: '暂存' })
+  })
+  assert.equal(result.status, 200)
+  const original = readFileSync(join(inbox, 'a.input.json'))
+  const sse = await fetch(started.url + '/api/events', { signal: AbortSignal.timeout(5000) })
+  assert.equal((await cli('stop')).running, false)
+  assert.match(await sse.text(), /data: refresh/)
+  await assert.rejects(fetch(started.url + '/api/state'))
+  assert.deepEqual(await cli('stop'), { ok: true, running: false })
+  const again = await cli('start')
+  const { tasks } = await (await fetch(again.url + '/api/state')).json() as { tasks: { status:string; reason:string }[] }
+  assert.equal(tasks.length, 1)
+  assert.equal(tasks[0].status, 'held')
+  assert.equal(tasks[0].reason, '暂存')
+  assert.deepEqual(readFileSync(join(inbox, 'a.input.json')), original)
+})
+
+test('无关端口被占用时启动失败，不收取文件，不停止其他进程', async (t) => {
+  const { cli, home, env } = fixture(t)
+  const server = createServer()
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.close() })
+  const address = server.address()
+  assert.ok(address && typeof address === 'object')
+  mkdirSync(env.COLLAB_EXCHANGE, { recursive: true })
+  writeFileSync(join(env.COLLAB_EXCHANGE, 'a.task.json'), JSON.stringify({ from: 'dot', title: 'a', body: 'x' }))
+  const override = { COLLAB_PORT: String(address.port) }
+  assert.equal((await cli('start', 1, override)).ok, false)
+  await assert.rejects(serve(home, address.port), { code: 'EADDRINUSE' })
+  assert.equal(existsSync(join(home, 'private')), false)
+  assert.equal(existsSync(join(env.COLLAB_EXCHANGE, 'a.input.json')), false)
+  assert.equal((await cli('stop', 0, override)).running, false)
+  assert.ok(server.listening)
+})
+
+test('前台模式也经过自检，崩溃后可清理失效通道并重新启动', async (t) => {
+  const { cli, bin, env } = fixture(t)
+  const child = spawn(process.execPath, [bin, 'run'], { env, stdio: ['ignore', 'pipe', 'inherit'] })
+  const exited = once(child, 'exit')
+  try {
+    const lines = createInterface({ input: child.stdout })
+    const [line] = await once(lines, 'line', { signal: AbortSignal.timeout(6000) })
+    assert.match(line, /127\.0\.0\.1/)
+    assert.equal((await cli('status')).running, true)
+  } finally {
+    child.kill('SIGKILL')
+    await exited
+  }
+  assert.equal((await cli('status')).running, false)
+  assert.equal((await cli('start')).running, true)
+})
+
+test('工作区存在没有控制接口的旧服务时，不误判已停止或开第二个实例', async (t) => {
+  const { cli, home, env } = fixture(t)
+  const app = await serve(home, 0, env.COLLAB_EXCHANGE)
+  try {
+    for (const verb of ['status', 'doctor', 'start', 'stop'])
+      assert.match((await cli(verb, 1)).error, /占用/)
+    assert.equal((await fetch(app.url + '/api/state')).status, 200)
+  } finally {
+    await app.close()
+  }
+})
+
+test('统一入口从其他目录传路径和端口，自动定位任务实例并通过标准输入核对', async (t) => {
+  const { cli, home, env } = fixture(t)
+  const flags = ['--home', home, '--exchange', env.COLLAB_EXCHANGE, '--port', '0']
+  const other = { COLLAB_HOME: join(home, 'other'), COLLAB_PORT: '1234' }
+  assert.equal((await cli([...flags,'start'], 0, other)).listening, true)
+  assert.equal((await cli(['assist','list'], 1, other)).ok, false)
+  assert.equal((await cli(['status','--clients'], 1)).ok, false)
+  writeFileSync(join(env.COLLAB_EXCHANGE, 't.task.json'), JSON.stringify({ from: 'dot', title: 't', body: 'x' }))
+  const { tasks } = await cli([...flags,'assist','list'], 0, other)
+  assert.equal(tasks[0].id, 't')
+  const draft = JSON.stringify({ target: 'muse', dedicated: true, background: true, unchanged: true,
+    loggedIn: true, idle: true, input: 'draft' })
+  const result = await cli([...flags,'assist','gate','t','1','-'], 0, other, draft)
+  assert.equal(result.next, 'stop')
+  assert.equal(result.status, 'held')
+  assert.equal((await cli([...flags,'stop'], 0, other)).running, false)
+})
+
+test('从调用目录读取 UTF-8 请求文件，不泄漏正文，不重复创建，不覆盖其他版本', async (t) => {
+  const { root, env, cli } = fixture(t)
+  await cli('start')
+  const file = join(root, '含 空格.json')
+  const args = ['assist', 'create', 'note-01', relative(tmpdir(), file)]
+  const draft = { from: 'muse', title: '文本', body: '仅核对字数' }
+  writeFileSync(file, JSON.stringify(draft))
+  const result = await cli(args)
+  assert.equal(result.status, 'pending')
+  assert.equal(result.to, 'dot')
+  assert.equal(result.issues, 0)
+  assert.equal(JSON.stringify(result).includes(draft.body), false)
+  assert.deepEqual(await cli(args), result)
+  const original = join(env.COLLAB_EXCHANGE, 'note-01.input.json')
+  assert.equal(JSON.parse(readFileSync(original, 'utf8')).body, draft.body)
+  for (const invalid of [JSON.stringify({ ...draft, body: '变更' }),
+    JSON.stringify({ ...draft, op: 'pause' }), '{"from":"dot","from":"muse","title":"a","body":"b"}']) {
+    writeFileSync(file, invalid)
+    assert.equal((await cli(args, 1)).ok, false)
+  }
+  assert.equal(JSON.parse(readFileSync(original, 'utf8')).body, draft.body)
+  assert.equal((await cli(['assist','list'])).tasks.length, 1)
+})
+
+test('系统快捷方式能从其他目录启停同一工作区', async (t) => {
+  if (!['darwin', 'win32'].includes(process.platform)) return t.skip('仅在对应桌面系统执行快捷方式')
+  const { cli, env, root } = fixture(t)
+  const [start, stop] = process.platform === 'win32'
+    ? ['start.cmd', 'stop.cmd'] : ['启动工作台.command', '停止工作台.command']
+  for (const name of [start, stop]) cpSync(name, join(root, name))
+  const launch = execa({ cwd: tmpdir(), env, timeout: 15000, stdin: 'ignore', reject: false })
+  const app = launch(join(root, start))
+  try {
+    const lines = createInterface({ input: app.stdout })
+    const [first] = await once(lines, 'line', { signal: AbortSignal.timeout(8000) })
+    assert.match(first, /127\.0\.0\.1:/)
+    assert.equal((await cli('status')).listening, true)
+    const closed = await launch(join(root, stop))
+    assert.equal(closed.exitCode, 0, closed.stderr)
+    assert.deepEqual(JSON.parse(closed.stdout), { ok: true, running: false })
+    assert.equal((await app).exitCode, 0)
+    assert.equal((await cli('status')).running, false)
+  } finally {
+    if (app.nodeChildProcess.exitCode === null) await cli('stop')
+  }
+})

@@ -1,36 +1,58 @@
 # Agent Collab
 
-在同一台 Mac 上，让 Dot 和 Muse 交接一份任务。你可以继续工作，回来后按编号查看进度。**工作台自动收文件、核对版本和归档。向助手发送请求，需要本人或获准的 Codex 在专用会话中操作。** 两端可互换方向，原发起方读回结果并决定签收或拒收。
+Agent Collab 是一个在本机运行的文本任务工作台。Dot 和 Muse 可以互换发起方与接收方，共用一个文件夹。你可以离开一段时间，再按原编号查看交付、签收或暂停的原因。
 
-| 现在想做什么 | 从哪里开始 |
+| 想做什么 | 入口 |
 | --- | --- |
-| 第一次使用 | [安装并启动](#start) → [交接第一单](#first) |
-| 已有任务，离开一段时间后回来 | [查看原单和暂停原因](docs/OPERATIONS.md#return)，不要重新建单 |
-| 让 Codex 协助操作 | [委托示例](#delegate) · [逐步核对与提交](docs/OPERATIONS.md#assist) |
-| 让另一个项目投件 | [项目接入与文件协议](docs/OPERATIONS.md#files) · [跨单复核](docs/OPERATIONS.md#rounds) |
-| 查实现、验收和限制 | [需求与开发计划](docs/DEVELOPMENT_PLAN.md) · [八轮实验记录](docs/EXPERIMENTS.md) |
+| 在 Windows 或 macOS 上安装、自检、启停 | [快速开始](#start) · [浏览器准备](#clients) |
+| 让其他程序调工作台、创建任务或查进度 | [命令与返回值](docs/OPERATIONS.md#control) · [建单和文件协议](docs/OPERATIONS.md#files) |
+| 交接一份文本 | [手动操作](#first) · [委托 Codex](#delegate) · [请发起方签收](docs/OPERATIONS.md#receipt) |
+| 处理占用、断线和迟到结果 | [回到原单](docs/OPERATIONS.md#return) · [异常与备份](docs/OPERATIONS.md#faults) |
+| 了解实现和限制 | [需求与开发计划](docs/DEVELOPMENT_PLAN.md) · [八轮实验记录](docs/EXPERIMENTS.md) |
+
+**工作台自动完成**本机文件收取、编号去重、版本校验、历史保存和有效回执归档。关机期间到达的文件会在下次启动时补收。暂停的任务保留原编号和原因。
+
+**向会话发送消息和作出签收决定需要指定操作者。** 本人或获准的 Codex 负责投递，发起方读回并独立决定是否接受，也可由本人在工作台裁定。启动服务不会打开网页、操控键鼠、唤醒空闲助手或自动同意结果。
 
 <a id="start"></a>
 
-## 安装并启动
+## 快速开始
 
-在 `agent-collab` 根目录运行。使用 Node.js 24.19.0 或更新的 24.x。使用 nvm 时可先执行 `nvm use`。首次安装需要依赖来源或本机缓存。
+需要 Node.js 24.19.0 或更新的 24.x 和 npm。Windows 用 PowerShell 或命令提示符，macOS 用终端。以下命令均在项目根目录逐条运行。首次安装需要访问依赖源或已有缓存。版本见 [.nvmrc](.nvmrc)。使用 nvm 且已安装该版本时，先执行 `nvm use 24.19.0`，再核对 `node --version`。
 
 ```sh
 node --version
 npm ci --ignore-scripts
 npm run build
-npm start
+npm run doctor
 ```
 
-看到终端打印的工作台地址和共享目录后，保持这个终端运行。自行打开 [默认工作台](http://127.0.0.1:47831/)。启动程序不会打开页面。端口或目录有改动时，以终端输出和页面「共享文件夹」为准。
+自检通过后，按用途选择一种启动方式。每次启动都会重新自检。缺少依赖或页面资源时，按输出中的提示修复再启动。
 
-| 默认位置 | 用途 |
+| 操作 | 两个平台通用的命令 |
 | --- | --- |
-| `~/AgentCollab/exchange/` | 只把此目录授权给需要收发的两个助手。两端分别确认可读输入、可新建文件和改名 |
-| `~/AgentCollab/private/` | 保存任务、原件、暂停原因和中继记录。仅工作台使用，不向助手共享 |
+| 只在本机收件或整理待办，后台运行 | `npm run start:background` |
+| 希望交接给 Dot 和 Muse，先完成[双端核对](#clients) | `npm run start:background -- --clients` |
+| 查运行地址、共享目录、暂停状态与异常数 | `npm run status` |
+| 前台运行，保留终端，按 `Ctrl+C` 关闭 | `npm start` |
+| 停止工作台，保留原件和队列 | `npm stop` |
 
-**以后启动**用 `npm start` 或双击 [启动工作台.command](启动工作台.command)。更新依赖后重装，更新页面后重新构建。关闭网页不停止服务。服务终端按 `Ctrl+C` 停止，下次用同一工作区启动会补收文件。使用独立工作区时，每次都要带上[原来的目录和端口配置](docs/OPERATIONS.md#workspace)。
+服务就绪后，手动打开输出中的 `url`，默认地址为 [http://127.0.0.1:47831/](http://127.0.0.1:47831/)。关网页不会停服务。默认工作区位于个人主目录下的 `AgentCollab`。**只给助手共享 `exchange`，不要共享 `private`。** 独立工作区每次都要沿用[原目录和端口](docs/OPERATIONS.md#workspace)。
+
+也可以双击启动或停止默认工作区。Windows 用 [start.cmd](start.cmd) 和 [stop.cmd](stop.cmd)，macOS 用 [启动工作台.command](启动工作台.command) 和 [停止工作台.command](停止工作台.command)。快捷方式启动前台本机队列，窗口需保留。要检查双端，请用带 `--clients` 的命令。更新依赖后重装，更新页面后重新构建。
+
+<a id="clients"></a>
+
+## 需要提前打开浏览器吗
+
+只收取本机文件、查看记录或手动签收时不需要。要按已验证的网页方式协作，请先在方便的时间完成准备。
+
+1. 在同一台电脑的浏览器中打开个人 Dot 和 Muse 的专用会话，分别登录并核对账号、会话和最后一条消息。只看域名不能确认已登录。
+2. 两端分别核实可读取指定输入、在同一 `exchange` 新建文件并改名。网页可发消息也可能无权读本机文件。
+3. 两页都留在后台，确认空闲、实际输入框为空，前台与最近激活记录一致。占用或不清楚时先留单，不清草稿。
+4. 只检查用 `npm run doctor -- --clients`。直接后台启动用 `npm run start:background -- --clients`。按提示分别确认，任一端未确认就不启动新服务。
+
+检查依据来自本人回答或[外部程序提供的近期观察](docs/OPERATIONS.md#clients)。程序不读取浏览器的登录凭据。结果只代表当次观察，投递前须重新核对。已有双端实测来自 macOS 上的 Chrome，Windows 上还需分别验证两端的文件访问与后台操作能力。
 
 <a id="first"></a>
 
@@ -50,7 +72,7 @@ npm start
 
 ## 委托 Codex 在后台处理
 
-在能操作这台 Mac 的 Codex 会话中发送下列文字，替换方括号内容。只交给一个操作者。专用页未准备好时先保留任务，准备页面可能切换前台。
+在能操作本机专用页的 Codex 会话中发送下列文字，替换方括号内容。只交给一个操作者。专用页未准备好时先保留任务，准备页面可能切换前台。
 
 > 按 agent-collab/docs/OPERATIONS.md 的后台投递流程，在 [工作台地址] 核对 [共享目录] 的 [任务编号]。允许你仅对这一单操作我的 Dot 和 Muse 专用后台会话，向接收方提交一次取件请求，收到结果后请原发起方独立验算并签收或拒收。只允许读写该单约定的文件。不切前台，不使用系统键鼠或剪贴板。遇到草稿、占用、权限不足或状态不明时停止，保留原单和原因等我回来。报告原编号、实际决定和未验项。
 
@@ -60,4 +82,4 @@ npm start
 
 v0.1.0 适合可信的单人环境。只监听本机 `127.0.0.1`，不需要公网入口、定时轮询或常驻插件。Dot 和 Muse 在线服务仍需网络。本机文件为明文，能访问本机接口或共享目录的其他程序可能读写任务。角色和摘要不能认证身份。请勿写入账号凭据、私人对话或未经授权的资料。
 
-运行 `npm run check` 执行类型检查、隔离测试和构建，不连接真实助手。项目使用 [AgentKnock 本地中继](vendor/agent-knock/README.md)、Chokidar、Vue 3、Lucide 和 Vite。项目自身许可证待维护者选定，第三方代码保留原许可。仓库仅收录可公开材料，不提交工作区、聊天记录和实验原件。
+运行 `npm run check` 执行类型检查、隔离测试和构建，不连接真实助手。命令行和脚本的依赖见[工具选型](docs/DEVELOPMENT_PLAN.md#tools)，本地中继见 [AgentKnock](vendor/agent-knock/README.md)。项目自身许可证待维护者选定，第三方代码保留原许可。仓库仅收录可公开材料，不提交工作区、聊天记录和实验原件。

@@ -33,6 +33,20 @@ function dispose(q: Queue, work: () => void) {
   }
 }
 
+test('新任务避免使用 Windows 保留设备名，保留含同样字母的普通编号', (t) => {
+  const q = new Queue(home(t))
+  dispose(q, () => {
+    for (const id of ['cOn', 'Prn', 'NUL', 'aux', 'COM1', 'com9', 'LPT1', 'lpt9'])
+      assert.throws(() => q.command({ ...draft, id }, true), /保留设备名/)
+    assert.deepEqual(q.board(true).tasks, [])
+    assert.deepEqual(q.exchange.list(), [])
+    for (const id of ['CON-1', 'job_AUX', 'com10'])
+      q.command({ ...draft, id }, true)
+    assert.equal(q.board(true).tasks.length, 3)
+    assert.deepEqual(q.board(true).problems, [])
+  })
+})
+
 test('双向文件交接与绑定原件的签收，重复入站不改编号或终态', (t) => {
   const dir = home(t)
   for (const role of ['dot', 'muse']) {
