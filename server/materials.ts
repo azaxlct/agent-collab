@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { Material, Materials, Task } from '../shared/model.ts'
 import { canExpect } from '../shared/attention.ts'
-import { assetName, maxAssetBytes, type Exchange } from './files.ts'
+import { assetName, maxAssetBytes, maxPackageBytes, type Exchange } from './files.ts'
 import type { Entry, Journal } from './journal.ts'
 import { baseFile, placeholder, sha256 } from './pack.ts'
 import { content, correctionInstruction, expectationDigest, hash, Invalid, materialDigest, requireState } from './protocol.ts'
@@ -10,7 +10,6 @@ import { content, correctionInstruction, expectationDigest, hash, Invalid, mater
 const incoming = baseFile.extend({ sha256, data: z.string() })
 const files = z.array(z.union([incoming, placeholder])).min(1).max(16)
 const bundle = z.strictObject({ independent: z.boolean(), files })
-const maxTotal = 16 * 1024 * 1024
 const digest = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex')
 
 function prepare(id: string, list: z.infer<typeof files>, at: number) {
@@ -25,7 +24,7 @@ function prepare(id: string, list: z.infer<typeof files>, at: number) {
     const { data, ...meta } = item
     const bytes = Buffer.from(data, 'base64')
     total += bytes.length
-    requireState(bytes.length <= maxAssetBytes && total <= maxTotal, '单个文件限 8 MiB，整单限 16 MiB')
+    requireState(bytes.length <= maxAssetBytes && total <= maxPackageBytes, '单个文件限 8 MiB，整单限 16 MiB')
     requireState(bytes.toString('base64') === data && digest(bytes) === meta.sha256, '文件内容与声明的版本摘要不符')
     assets.set(item.key, bytes)
     return { ...meta, at, size: bytes.length, file: assetName(id, item.key), state: 'delivered' }
@@ -78,7 +77,7 @@ export function supply(row: Entry, raw: unknown, now: number) {
   const result = files.safeParse(raw)
   if (!result.success || result.data.some(f => 'state' in f)) throw new Invalid('请仅提交缺件的文件和摘要')
   const { records, assets, total } = prepare(t.id, result.data, now)
-  requireState([...m.files, ...row.sealed ?? []].reduce((s, f) => s + (f.size ?? 0), total) <= maxTotal,
+  requireState([...m.files, ...row.sealed ?? []].reduce((s, f) => s + (f.size ?? 0), total) <= maxPackageBytes,
     '整单材料不能超过 16 MiB')
   for (const f of records) {
     const slot = m.files.find(x => x.key === f.key)

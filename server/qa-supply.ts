@@ -4,13 +4,14 @@ import type { Material } from '../shared/model.ts'
 import { canComplete } from '../shared/attention.ts'
 import { lockedExpectation } from './context.ts'
 import { compareQaAgreement } from './qa-evidence.ts'
-import type { Exchange } from './files.ts'
+import { maxPackageBytes, type Exchange } from './files.ts'
 import type { Entry, Journal } from './journal.ts'
 import { fileKey, sha256 } from './pack.ts'
 import { Conflict, hash, Invalid, requireState } from './protocol.ts'
 
 const proof = z.strictObject({
-  report: sha256, projection: sha256, reportKey: fileKey.optional(), projectionKey: fileKey.optional()
+  report: sha256, projection: sha256, reportKey: fileKey.optional(), projectionKey: fileKey.optional(),
+  pairBytes: z.int().positive().max(maxPackageBytes).optional()
 })
 const roles = z.strictObject({ reportKey: fileKey, projectionKey: fileKey })
 const proposal = z.object({
@@ -95,7 +96,7 @@ export function inspectReturn(row: Entry, data: Record<string, unknown>, db: Jou
 export function inspectQaSupply(row: Entry, raw: unknown, db: Journal, exchange: Exchange) {
   const parsed = proof.safeParse(raw)
   requireState(parsed.success, '请使用同版工作台重新核对 QA 文件')
-  const { report, projection, reportKey, projectionKey } = parsed.data
+  const { report, projection, reportKey, projectionKey, pairBytes } = parsed.data
   const { task, qaSupply: prior } = row
   const m = task.materials
   requireState(task.context?.projectId === 'yakusokux-qa' && task.status === 'sent' &&
@@ -103,10 +104,11 @@ export function inspectQaSupply(row: Entry, raw: unknown, db: Journal, exchange:
   requireState((reportKey || projectionKey) && reportKey !== projectionKey && report !== projection,
     '请指定不同的报告和投影文件编号')
   const actual = m.files.filter(f => f.phase === 'actual')
+  const eligible = (f: Material) => !f.file && f.source === task.from &&
+    (f.state === 'missing' || f.state === 'collected')
   // A no-op supply must not serve as an equality test on unread files.
   requireState(!(prior?.reportKey && prior.projectionKey) && actual.some(f =>
-    (f.key === reportKey || f.key === projectionKey) && !f.file && f.source === task.from &&
-    (f.state === 'missing' || f.state === 'collected')), '所指材料没有可补交的缺件，请沿用原单')
+    (f.key === reportKey || f.key === projectionKey) && eligible(f)), '所指材料没有可补交的缺件，请沿用原单')
   const pair = hash({ report, projection })
   requireState(!prior || (pair === prior.pair &&
     (!prior.reportKey || !reportKey || prior.reportKey === reportKey) &&
@@ -124,6 +126,14 @@ export function inspectQaSupply(row: Entry, raw: unknown, db: Journal, exchange:
       const matches = candidates.filter(f => f.sha256 === expected)
       requireState(matches.length === 1, '已交原件与本次配对不符或有歧义，请按原约定同时指定 --report-key 和 --projection-key')
       keys[other] = matches[0].key
+    } else {
+      // A partial binding blocks generic supply until this exact pair is
+      // complete. Check both slots and both byte lengths before locking it.
+      requireState(actual.some(f => f.key !== keys.reportKey && f.key !== keys.projectionKey && eligible(f)),
+        '原单没有同一来源可补交的另一件，请核对缺件清单和来源')
+      requireState(pairBytes !== undefined, '请使用同版工作台核对整对材料的大小')
+      requireState(m.files.reduce((n, f) => n + (f.size ?? 0), pairBytes) <= maxPackageBytes,
+        '补齐报告和投影后将超出整单上限，请核对原单材料大小')
     }
   }
   const pending = new Map<string, string>()
@@ -136,8 +146,7 @@ export function inspectQaSupply(row: Entry, raw: unknown, db: Journal, exchange:
       requireState(original(row, slot, db, exchange).digest === digest, '已交原件与本次报告或投影不符，请找回同一批次')
       verified.push(key)
     } else {
-      requireState(slot.source === task.from && (slot.state === 'missing' || slot.state === 'collected') &&
-        key !== prior?.reportKey && key !== prior?.projectionKey,
+      requireState(eligible(slot) && key !== prior?.reportKey && key !== prior?.projectionKey,
         '请核对原单缺件状态、来源和已登记的配对')
       pending.set(key, digest)
     }

@@ -65,6 +65,21 @@ test('完整核对超过 16 项的来源与样本，未选业务组、缺样和�
   assert.throws(() => verifyQaEvidence(json(p.report), json(p.projection), { ...p.input, planSha: undefined }))
 })
 
+test('访次范围可换序，双访次原件顺序固定，仅计划访次可声明投影复现状态', () => {
+  for (const planned of [true, false]) {
+    const reversed = observeCase(planned, ['live', 'ended'], 2)
+    assert.throws(() => verifyQaEvidence(json(reversed.report), json(reversed.projection), reversed.input), /双访次/)
+    const { report, projection, input } = observeCase(planned, ['ended', 'live'], 2)
+    const verify = (projectionReproduced?: boolean) =>
+      verifyQaEvidence(json({ ...report, projectionReproduced }), json(projection), { ...input, scope: 'observe:live,ended' })
+    verify()
+    for (const value of [true, false]) {
+      if (planned) verify(value)
+      else assert.throws(() => verify(value), /无计划/)
+    }
+  }
+})
+
 async function fixture(t: TestContext) {
   const temp = mkdtempSync(join(tmpdir(), 'collab-qa-'))
   const home = join(temp, 'ws')
@@ -270,9 +285,8 @@ function legacyFile(key: string, bytes: Buffer, phase = 'actual') {
 }
 const missing = (key: string) => ({ key, source: 'dot', phase: 'actual', version: 'slot-1', state: 'missing' })
 
-async function legacy(t: TestContext, files: object[]) {
+async function legacy(t: TestContext, files: object[], text = Buffer.from('neutral')) {
   const f = await fixture(t)
-  const text = Buffer.from('neutral')
   f.issue({ op: 'pack', ...f.original, materials: { independent: true, files: [legacyFile('A', text, 'input'), ...files] } })
   f.act('prepare')
   f.act('sent')
@@ -281,6 +295,52 @@ async function legacy(t: TestContext, files: object[]) {
   f.material('release', { text: '合成材料' })
   return f
 }
+
+test('分次补件前须有同一来源的另一缺件，拒绝后原单仍可按普通清单补件', async t => {
+  const f = await legacy(t, [missing('B'), { ...missing('C'), source: 'muse' }])
+  const before = structuredClone(f.state())
+  const report = json(f.report), projection = json(f.projection)
+  for (const single of [{ reportKey: 'B' }, { projectionKey: 'B' }]) {
+    await assert.rejects(f.call({ supplyTo: 'first', ...single }), /同一来源/)
+  }
+  const batch = { report: sha(report), projection: sha(projection), pairBytes: report.length + projection.length, reportKey: 'B' }
+  const payload = { op: 'supply', id: 'first', version: f.current().version, files: [legacyFile('B', report)] }
+  assert.throws(() => f.issue({ op: 'qa', revision: before.revision, payload: { ...payload, batch } }), /同一来源/)
+  assert.deepEqual(f.state(), before)
+  assert.ok(!readdirSync(f.exchange).includes('first.asset-B.bin'))
+  await f.restart()
+  f.issue({ ...payload, files: [legacyFile('B', Buffer.from('first')), { ...legacyFile('C', Buffer.from('second')), source: 'muse' }] })
+  assert.ok(f.current().materials?.actualManifestHash)
+})
+
+test('分次补件预留整对容量，超出一字节时不写首件，恰好 16 MiB 时重启后能补齐', async t => {
+  const limit = 8 * 1024 * 1024
+  const f = await legacy(t, [missing('R'), missing('P')], Buffer.alloc(limit, 65))
+  const before = structuredClone(f.state())
+  const report = json(f.report), projection = json(f.projection)
+  const padded = (extra: number) =>
+    Buffer.concat([report, Buffer.alloc(limit + extra - report.length - projection.length, 32)])
+  const over = padded(1)
+  writeFileSync(join(f.root, 'report.json'), over)
+  const first = { supplyTo: 'first', projectionKey: 'P' }
+  for (const single of [first, { supplyTo: 'first', reportKey: 'R' }])
+    await assert.rejects(f.call(single), /补齐报告和投影/)
+  const batch = { report: sha(over), projection: sha(projection), projectionKey: 'P' }
+  const apply = (pairBytes?: number) => f.issue({ op: 'qa', revision: before.revision, payload: {
+    op: 'supply', id: 'first', version: f.current().version, batch: { ...batch, pairBytes }, files: [legacyFile('P', projection)]
+  } })
+  assert.throws(() => apply(), /整对材料/)
+  assert.throws(() => apply(over.length + projection.length), /补齐报告和投影/)
+  assert.deepEqual(f.state(), before)
+  assert.ok(!readdirSync(f.exchange).includes('first.asset-P.bin'))
+  writeFileSync(join(f.root, 'report.json'), padded(0))
+  await f.call(first, (await f.draft(first)).reviewHash)
+  await f.restart()
+  const second = { supplyTo: 'first', reportKey: 'R' }
+  await f.call(second, (await f.draft(second)).reviewHash)
+  assert.ok(f.current().materials?.actualManifestHash)
+  assert.deepEqual(readFileSync(join(f.exchange, 'first.asset-R.bin')), padded(0))
+})
 
 // A second valid business pair for the very same task/run/version. Its
 // projection differs by one capture time and all references are consistent.

@@ -3,7 +3,7 @@ import { lstatSync, realpathSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { draft, reference } from './context.ts'
-import { assetKeyPattern, directoryKey, readStableFile } from './files.ts'
+import { assetKeyPattern, directoryKey, maxPackageBytes, readStableFile } from './files.ts'
 import { isMaterialPath, readSource } from './material-files.ts'
 import { Invalid, parseUniqueJson } from './protocol.ts'
 
@@ -119,7 +119,7 @@ export function bundle(id: string, file: string, options: FileOptions, version?:
       throw new Invalid('同一来源文件不能同时作为输入和未开放的实际材料')
     phases.set(location, entry.phase)
     total += bytes.length
-    if (total > 16 * 1024 * 1024)
+    if (total > maxPackageBytes)
       throw new Invalid('文件每份最多 8 MiB，合计最多 16 MiB')
     if (createHash('sha256').update(bytes).digest('hex') !== metadata.sha256)
       throw new Invalid('材料摘要不符，请核对同一版本的文件')

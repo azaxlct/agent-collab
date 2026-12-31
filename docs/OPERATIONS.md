@@ -271,6 +271,8 @@ node bin/agent-collab.mjs assist find --project-id p1 --external-id ref-101 --at
 
 **准备条件。** 使用支持 `assist qa-draft --help` 的 CLI 和同版的本机工作台。工作台需要运行，以便核对已有轮次。无需启动 QA 服务或打开客户端。按[外部调用](#control)指定原工作区，切勿为绕开既有任务另开空工作区。隔离演练另用临时工作区和合成文件。只用获准向接收方开放的脱敏文件，放在仓外独立目录中，避开 `private` 和 `exchange`。两个文件参数是相对 `--root` 的路径，沿用[文件限制](#materials)。
 
+**交接前先复算。** 由 QA 按 `yakusokux-qa/v2/README.md#report-replay` 使用原 QA 版本、同次投影、原命令和参数离线复算完整报告，核实原单范围和判据。即使 `reportCheck=matched`，也只确认文件与给定摘要相符。仅查进度或原件不齐时先[追溯原单](#trace)。
+
 **第一步，只查证和拟稿。** 以下从 QA 仓根调用，先用原单登记值替换示例参数。`PROJECTION_SHA256` 和 `REPORT_SHA256` 分别取原单事先独立留存的投影和完整报告摘要，均为 64 位小写十六进制值。不要用待核文件现算的值自证，也不要从待核报告抄取预期投影摘要。原单号、尝试号和范围同样独立给出。
 
 ```sh
@@ -283,13 +285,13 @@ node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection
 | `--projection-sha256` | 同时比对投影原始字节与 `reference.sha256`。重新排版、重编码或改变换行都需重新核对。`meta.sourceSha256` 只标记声明的来源，命令不读取原始现场 |
 | `--report-sha256` | 比对完整报告的原始字节，包含编码和换行。相符时返回 `reportCheck=matched`，不符时拒绝出具或应用草稿。用于识别格式仍然有效的判据删除、理由改写或文件替换 |
 | `--scope business:mobile,orders` | 按事先选定的全部业务组填写。与投影各组、报告 `scopes` 及 `notExamined` 的补集一致。不能只选未通过的组。业务报告不绑定访次计划 |
-| `--scope observe:ended,live` | 无计划时核对默认两类访次。已绑定计划时给出全部约定种类，包括 `missingVisits`，并加 `--plan-sha ORIGINAL_PLAN_SHA`，单类计划可写 `observe:ended` 或 `observe:live`。计划摘要取原计划留存值，不是文件字节摘要。命令核对摘要声明，计划原件和复现结果由 QA 核验 |
+| `--scope observe:ended,live` | 无计划时核对默认两类访次，报告不能含 `projectionReproduced`。有计划时给出全部约定种类，包括 `missingVisits`，并加 `--plan-sha ORIGINAL_PLAN_SHA`，单类计划可写 `observe:ended` 或 `observe:live`。取原计划留存的 `planSha`，勿用计划文件字节摘要。范围声明可换序，实际双访次必须先 `ended` 后 `live` |
 | `--from`、`--material-version` | 发起方兼本次文件提供方，取 `dot` 或 `muse`。批次版号用数字，可加 `v` 或 `pack-` 前缀，例如 `v1`、`pack-2`。新单的文件版号沿用此值。可见标识都不能暗示结论 |
 | `--max-rounds` | 首单可设 1 至 20，默认 1。续单继承原上限。尝试号与轮次分开 |
 
-工作台检查两份元数据、环境与证据类型、QA 和目标提交、目标与实测版本、服务构建、版本缺口，逐行核实样本和每个检查项的来源指针。错挂、版本缺失、范围不明、文件异常或格式不符时退出码非零，没有可用草稿。`REVIEW_REQUIRED` 可以交接，不能据此断定产品失败。只验交接结构与引用，不重算业务规则，也不认证原件、报告作者或审核人。
+工作台检查两份元数据、环境与证据类型、QA 和目标提交、目标与实测版本、服务构建、版本缺口，逐行核实样本和每个检查项的来源指针。本地候选文件错挂、版本缺失、范围不明、读取失败或格式不符时退出码非零。校验先于查重，失败不能推断没有原单。已有单的原件异常可能返回退出码 0 和 `unverified`，须按下方 JSON 分流。`REVIEW_REQUIRED` 可以交接，不能据此断定产品失败。工作台只验交接结构与引用，不重算业务规则，也不认证原件、报告作者或审核人。
 
-**旧单没有独立报告摘要时**，可省略 `--report-sha256`。`reportCheck=not-provided` 表示报告完整性未获独立摘要确认，即使生成了 `reviewHash` 也不能据此确认判据齐全。请由 QA 使用原版本、同次投影和原参数离线复算并逐项核对，再决定是否应用。工作台不重采、不重跑业务。投影摘要仍必填。
+**旧单没有独立报告摘要时**，只读预览可省略 `--report-sha256`，投影摘要仍必填。`reportCheck=not-provided` 表示报告完整性未获独立摘要确认。即使生成了 `reviewHash` 也不能据此确认判据齐全。保留缺口，回原单核实来源和复算差异，未核清前不要应用。工作台不重采、不重跑业务。
 
 **第二步，按返回值分流。** `qa-draft` 只读本机快照和指定源文件，补件时还核对已交原件。它向标准输出写 JSON，不主动扫描、不创建草稿文件、不入队、不投递、不签收、不触发提醒。返回 `next=stop` 时等待核对。
 
@@ -331,7 +333,7 @@ node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection
 - 任一项为 `different` 时，`coverage=changed` 表示原约定或计划已变。停止套用旧预期，回原单核实或走下方新问题路径。证据不足时为 `unverified`。这两种情况都不提供 `context.parentExpectedHash`。`parentResultHash` 仍只关联紧邻上轮结果，不能替代预期引用。
 - 仅 `locked`、`scopeCheck=same` 且 `planCheck` 为 `same` 或 `not-bound` 时，预览才给出供人工核对的 `context.parentExpectedHash`，对应原单 `materials.expected.hash`。此时 `coverage` 仍为 `unverified`。旧版没有对照字段时按未核处理。
 
-**同一接收人补正。** `recipientIdentity`、`authorization` 和 `eligibility` 均保持 `unverified`。角色相同不能证明是同一个人，范围相同也不能证明原预期覆盖新问题。获准看私有记录后，用 `assist show round-01 --notes` 在原单核对退补理由、预期和依据。确认接收人、覆盖范围和授权后才继续。看过答案的人不能通过再写一次预期恢复独立性。
+**同一接收人补正。** `recipientIdentity`、`authorization` 和 `eligibility` 均保持 `unverified`。角色相同不能证明是同一个人，范围相同也不能证明原预期覆盖新问题。双访次补齐时按 `yakusokux-qa/v2/README.md#continuity` 对照首份的访次编号、时间和观察内容。业务组相同时也要核样本及判据。获准看私有记录后，用 `assist show round-01 --notes` 在原单核对退补理由、预期和依据。确认接收人、覆盖范围和授权后才继续。看过答案的人不能通过再写一次预期恢复独立性。
 
 1. 仅补已确认覆盖的缺项时，取返回的 `from` 和含 `parentExpectedHash` 的 `context`，按[普通续单](#rounds)另给新编号、标题和限定缺项的正文。例如“仅补第 2 行的遗漏说明，引用原预期，不能确认的部分保留未核”。不抄录预期、依据或私有退补备注，无需再执行 `expect` 或 `release`。
 2. 获准后用 `assist create round-02 correction.json` 建普通文本单。确需另交文件且已获准直接开放时，才按[文件单](#materials)添加 `materials.independent=false` 和明确的输入清单并指定 `--root`。普通输入会在建单时发布。引用不携带原文件，也不允许接收人自行读取其他目录或原单私有记录。
@@ -343,7 +345,7 @@ node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection
 
 #### 手中的版本是否已交给当前轮
 
-沿用第一步的 `qa-draft` 命令，去掉 `--after` 和 `--supply-to`。相同项目、原单号和尝试号只对照最新轮。看返回的 `id`、`round / maxRounds`、`from` 和 `materialVersion`。`version` 是工作台写操作用的任务版本。`reportCheck` 只说明本地报告与独立给定的摘要是否相符。
+沿用第一步的 `qa-draft` 命令，去掉 `--after`、`--new-review`、`--supply-to` 和补件用的单个文件编号。需要明确角色时同时指定两个编号。相同项目、原单号和尝试号只对照最新轮。看返回的 `id`、`round / maxRounds`、`from` 和 `materialVersion`。`version` 是工作台写操作用的任务版本。`reportCheck` 只说明本地报告与独立给定的摘要是否相符。
 
 | `comparison.status` | 依据和下一步 |
 | --- | --- |
@@ -365,7 +367,9 @@ node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection
 
 原单必须是同项目、同次尝试、同方向和同批次的独立文件单，已发送、未暂停且已获准开放实际材料。CLI 和原工作台需同时升级并重启。原单尚未开放时不查实际原件。沿用原编号，不要求重新建单。
 
-例如通用建单时已交报告 `K7`，投影 `m3` 待补。在原拟稿参数中去掉 `--max-rounds` 和 `--after`，用 `--supply-to` 指明原单，并按原清单表明两个角色。即使只补一件，本地仍需提供配对的两份文件。
+例如通用建单时已交报告 `K7`，投影 `m3` 待补。在原拟稿参数中去掉 `--max-rounds`、`--after` 和 `--new-review`，用 `--supply-to` 指明原单，并按原清单表明两个角色。即使只补一件，本地仍需提供配对的两份文件。
+
+**两件都缺且准备分次补交时**，先核清两个实际缺件的编号及来源。预览和写入首件前都会检查是否还有另一个与 `--from` 同来源的实际缺件，并把两件的字节数连同原单已有文件合计，整单限 16 MiB。不会自动替另一件选编号。若原单清单或容量不允许补齐，保留原单，回到交付约定核实。旧版已存的半对材料也不会被自动撤销或改配。已经交齐的报告和投影若因新增访次需要换版，走[退补或续轮](#rounds)。
 
 ```sh
 node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection.json --root ../qa-private --external-id sim-1 --attempt-id try-1 --projection-sha256 PROJECTION_SHA256 --report-sha256 REPORT_SHA256 --scope business:mobile --from dot --material-version v1 --supply-to legacy --report-key K7 --projection-key m3
@@ -685,7 +689,9 @@ node bin/agent-collab.mjs assist request-supplement round-01 7 "只给出了不�
 node bin/agent-collab.mjs assist show round-01 --notes
 ```
 
-核对状态 `returned`、原结果及退补要求。退补保留原件，结束该轮，不写签收文件，不自动投递或建单。迟到回执会引起冲突，须保留并核对后将冲突件移出，不能改写退补。需[引用原预期补正](#qa-return)时请用命令行。没有新报告的普通手写单经独立核实适用后，可从 `show` 取紧邻单的 `materials.expected.hash` 放入 `context.parentExpectedHash`，只能用于普通 `supplement`。工作台能核验引用和历史锁定事实，不能从手写正文证明新问题的含义或计划范围。已发现范围或计划变化时，不得靠手填摘要跳过核对。
+核对状态 `returned`、原结果及退补要求。退补保留原件，结束该轮，不写签收文件，不自动投递或建单。迟到回执会引起冲突，须保留并核对后将冲突件移出，不能改写退补。需[引用原预期补正](#qa-return)时请用命令行。没有新报告的普通手写单经独立核实适用后，可从 `show` 取紧邻单的 `materials.expected.hash` 放入 `context.parentExpectedHash`，只能用于普通 `supplement`。工作台能核验引用和历史锁定事实，不能从手写正文证明新问题的含义或计划范围。不得手填 QA 预览未提供的引用。
+
+连续退补且紧邻上轮是普通补正单时，获准后用 `find --trace --notes` 沿 `parentId / parentResultHash` 找到实际锁定预期的原轮。只在补正正文写入获准的依据引用，不把更早轮次的预期摘要挂到紧邻普通单上。无法核实原依据就保留未核。
 
 **第二轮补件**时点「新建补件单」，或将下例保存为 `round-02.json` 并执行 `node bin/agent-collab.mjs assist create round-02 round-02.json`。将 `parentResultHash` 占位文本替换为上一轮 `show` 返回的完整 `resultHash`，共 64 位小写十六进制字符。补件沿用原方向，材料版本须与上一轮不同。
 

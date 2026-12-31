@@ -175,8 +175,10 @@ export function verifyQaEvidence(reportBytes: Buffer, projectionBytes: Buffer, i
   const projection = read(projectionBytes, observeProjection, '访次投影')
   const report = read(reportBytes, observeReport, '访次完整报告')
   binding(projection.meta, report.reference, input)
+  check(input.planSha !== undefined || report.projectionReproduced === undefined, '无计划的访次报告不能声明投影复现状态')
   const rows = projection.visits
   const observed = rows.map(v => v.kind)
+  check(rows.length !== 2 || (observed[0] === 'ended' && observed[1] === 'live'), '双访次须按已截止、进行中顺序交付')
   check(exactSet([...observed, ...report.missingVisits], selected) &&
     (input.planSha !== undefined || exactSet(selected, kinds)),
     '访次、缺样与指定范围不一致，未绑定计划时须核对默认的两类访次')

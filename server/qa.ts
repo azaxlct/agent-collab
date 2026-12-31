@@ -3,6 +3,7 @@ import { z } from 'zod'
 import type { Board, Task, TaskContext } from '../shared/model.ts'
 import { attention, canComplete, hasFileProblem } from '../shared/attention.ts'
 import { checkParent, lockedExpectation, reference, sameAttempt, validateDraft } from './context.ts'
+import { maxPackageBytes } from './files.ts'
 import { readSource } from './material-files.ts'
 import { fileKey, type FileOptions, materialRoot, sha256 } from './pack.ts'
 import type { Service } from './service.ts'
@@ -175,7 +176,7 @@ function supplementation(task: Task | undefined, options: Options, report: Buffe
     total += bytes.length
     files.push(file(key, 'actual', slot.version, slot.source, bytes))
   }
-  requireState(total <= 16 * 1024 * 1024, '补件后材料将超出整单上限')
+  requireState(total <= maxPackageBytes, '补件后材料将超出整单上限')
   return { op: 'supply' as const, id: task.id, version: task.version, files }
 }
 
@@ -209,7 +210,8 @@ async function plan(origin: string, board: Board, instance: string, reportName: 
   // snapshot. It is not a transferable approval or an executable pack.
   const inputs = { root, reportName, projectionName, report: digest(report), projection: digest(projection), options }
   if (supplyTo) {
-    const batch = { report: inputs.report, projection: inputs.projection, reportKey, projectionKey }
+    const batch = { report: inputs.report, projection: inputs.projection, reportKey, projectionKey,
+      pairBytes: report.length + projection.length }
     const payload = { ...supplementation(current, options, report, projection), batch }
     const resolved = await checkPair(origin, { ...snapshot, id: payload.id, version: payload.version, batch })
     const slots = payload.files.map(({ key, phase, source, version }) => ({ key, phase, source, version }))
@@ -232,7 +234,7 @@ async function plan(origin: string, board: Board, instance: string, reportName: 
   requireState(!board.tasks.some(t => t.id.toLowerCase() === id.toLowerCase()) && !hasFileProblem(board, id),
     '生成编号已占用或存在同号文件，请保留原件核对')
   const input = Buffer.from(JSON.stringify(brief, null, 2) + '\n')
-  requireState(input.length + report.length + projection.length <= 16 * 1024 * 1024, '材料合计超出整单上限')
+  requireState(input.length + report.length + projection.length <= maxPackageBytes, '材料合计超出整单上限')
   const preview = { action: 'create', id, ...draft, independent: true, brief, reportCheck,
     ...(current && { eligibility: 'unverified', guidance: '须另核问题范围、复核人独立性和授权。本轮不引用旧预期。' }) }
   const reviewHash = hash({ ...snapshot, inputs, preview })

@@ -6,6 +6,7 @@ import { Invalid, taskId } from './protocol.ts'
 
 const maxBytes = 128 * 1024
 export const maxAssetBytes = 8 * 1024 * 1024
+export const maxPackageBytes = 16 * 1024 * 1024
 export const assetKeyPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/
 const suffix = /\.(task|result|receipt|input|inputs|actual)\.json$/
 const filename = new RegExp('^[A-Za-z0-9][A-Za-z0-9_-]{0,63}' + suffix.source)
