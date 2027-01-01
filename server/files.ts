@@ -128,11 +128,19 @@ export class Exchange {
   // A marker can appear after a retry was approved. Check its presence
   // without following links or reading another writer's partial data.
   hasPendingWrite(id: string): boolean {
-    return local('检查临时文件', () => {
+    return this.#hasAny(id, ['.result.part', '.receipt.part'])
+  }
+
+  hasReplyFiles(id: string): boolean {
+    return this.hasPendingWrite(id) || this.#hasAny(id, ['.result.json', '.receipt.json'])
+  }
+
+  #hasAny(id: string, suffixes: string[]): boolean {
+    return local('检查同号文件', () => {
       this.#checkRoot()
       if (process.platform === 'win32') requirePortableId(id)
       const base = join(this.folder, taskId(id))
-      return ['.result.part', '.receipt.part'].some(
+      return suffixes.some(
         (suffix) => fs.lstatSync(base + suffix, { throwIfNoEntry: false }) !== undefined
       )
     })

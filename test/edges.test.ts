@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -54,6 +54,87 @@ function scenario(t: TestContext) {
     }
   }
 }
+
+test('同号同题的旧回件不能让另一个工作区建单即签收，已有任务仍能幂等重查', t => {
+  const prior = scenario(t)
+  prior.create()
+  prior.action('prepare')
+  prior.action('sent')
+  prior.action('complete', '历史交付')
+  prior.action('accept', '历史决定')
+  const result = readFileSync(prior.file('result'))
+  const receipt = readFileSync(prior.file('receipt'))
+  for (const via of ['create', 'import']) {
+    const f = scenario(t)
+    writeFileSync(f.file('result'), result)
+    writeFileSync(f.file('receipt'), receipt)
+    if (via === 'create') assert.throws(f.create, /同号/)
+    else f.put('task', fromDot)
+    f.reopen()
+    assert.equal(f.board().tasks.length, 0)
+    assert.equal(existsSync(f.file('input')), false)
+    assert.deepEqual(readFileSync(f.file('result')), result)
+    assert.deepEqual(readFileSync(f.file('receipt')), receipt)
+    rmSync(f.file('result'))
+    f.scan()
+    assert.equal(f.board().tasks.length, 0)
+    rmSync(f.file('receipt'))
+    if (via === 'create') f.create()
+    else f.scan()
+    assert.equal(f.task().status, 'pending')
+    assert.deepEqual(f.board().problems, [])
+  }
+  prior.reopen()
+  prior.create()
+  assert.equal(prior.task().status, 'accepted')
+})
+
+test('输入发布前发现同号在途回件时，不创建新任务也不读取或改写临时文件', t => {
+  for (const key of ['receipt', 'result']) {
+    const f = scenario(t)
+    const part = f.file(key).replace(/\.json$/, '.part')
+    writeFileSync(part, '半份文件')
+    assert.throws(f.create, /同号/)
+    f.put('task', fromDot)
+    f.scan()
+    assert.equal(f.board().tasks.length, 0)
+    assert.equal(readFileSync(part, 'utf8'), '半份文件')
+    assert.equal(existsSync(f.file('input')), false)
+  }
+})
+
+test('首次发布输入中断后先核旧回件，已发布但尚未记账的输入仍能恢复', t => {
+  for (const afterWrite of [false, true]) {
+    const root = mkdtempSync(join(tmpdir(), 'collab-publish-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const q = new Queue(root)
+    const publish = q.exchange.publish.bind(q.exchange)
+    q.exchange.publish = (name, body) => {
+      if (afterWrite) publish(name, body)
+      throw new Error('模拟中断')
+    }
+    let original
+    try {
+      q.command({ op: 'create', id, ...fromDot }, true)
+      original = q.board(true).tasks[0]
+    } finally { q.close() }
+    writeFileSync(original.resultFile, JSON.stringify({ inputHash: original.inputHash, result: '同号回件' }))
+    const restored = new Queue(root)
+    try {
+      restored.scan()
+      const board = restored.board(true)
+      assert.equal(board.tasks[0].status, afterWrite ? 'receipt' : 'pending')
+      assert.equal(existsSync(original.inputFile), afterWrite)
+      assert.equal(board.problems.length, afterWrite ? 0 : 1)
+      if (!afterWrite) {
+        rmSync(original.resultFile)
+        restored.scan()
+        assert.ok(existsSync(original.inputFile))
+        assert.deepEqual(restored.board(true).problems, [])
+      }
+    } finally { restored.close() }
+  }
+})
 
 test('个人暂停期间先收取结果和签收文件，重启和解除全局暂停均不能替代本人继续', (t) => {
   const f = scenario(t)

@@ -176,6 +176,11 @@ test('草稿不改状态，手写旧单优先接续，已退补按紧邻结果�
   assert.equal(state().tasks.length, 2)
   await assert.rejects(call(fresh, next.reviewHash))
   assert.equal(state().tasks.length, 2)
+  const child = state().tasks.find(t => t.context?.round === 2)!
+  issue({ op: 'action', action: 'prepare', id: child.id, version: child.version })
+  const prompt = state().tasks.find(t => t.id === child.id)!.prompt
+  assert.match(prompt, /逐份回报/)
+  assert.doesNotMatch(prompt, /仅补正|parentExpectedHash|private-/)
 })
 
 test('换判定不改变独立输入，已签收的轮次只在明确指定上一单后反向续接', async t => {

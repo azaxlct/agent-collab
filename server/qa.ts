@@ -7,7 +7,8 @@ import { maxPackageBytes } from './files.ts'
 import { readSource } from './material-files.ts'
 import { fileKey, type FileOptions, materialRoot, sha256 } from './pack.ts'
 import type { Service } from './service.ts'
-import { hash, Invalid, requireState, supplementGuidance } from './protocol.ts'
+import { hash, Invalid, requireState } from './protocol.ts'
+import { followupContext, supplementGuidance } from '../shared/rounds.ts'
 import { type compareQaAgreement, verifyQaEvidence } from './qa-evidence.ts'
 
 const projectId = 'yakusokux-qa'
@@ -42,22 +43,17 @@ function blindBrief(scope: string) {
   }
 }
 
-function nextRound(options: Options, current?: Task) {
+function nextRound(options: Options, current?: Task): TaskContext {
   const { from, externalId, attemptId, materialVersion, after, maxRounds } = options
-  const previous = current?.context
-  if (current) {
-    requireState(after === current.id && previous && current.resultHash &&
-      (current.status === 'accepted' || current.status === 'returned'),
-      '只允许从当前已退补或已签收的上一轮续单')
-    requireState(!maxRounds || Number(maxRounds) === previous.maxRounds, '续单必须沿用首轮上限')
-    requireState(previous.round < previous.maxRounds, '本次尝试已到轮次上限')
-  } else requireState(!after, '未找到指定的上一轮，不能改建首单')
-  const round = (previous?.round ?? 0) + 1
-  const context: TaskContext = { projectId, externalId, attemptId, materialVersion, round,
-    maxRounds: previous?.maxRounds ?? Number(maxRounds ?? 1),
-    ...(current && { parentId: current.id, parentResultHash: current.resultHash!,
-      kind: current.status === 'returned' ? 'supplement' : 'review' }) }
-  if (current) checkParent(context, from, current)
+  if (!current) {
+    requireState(!after, '未找到指定的上一轮，不能改建首单')
+    return { projectId, externalId, attemptId, materialVersion, round: 1, maxRounds: Number(maxRounds ?? 1) }
+  }
+  const context = followupContext(current, materialVersion)
+  requireState(after === current.id && context, '只允许从当前已退补或已签收的上一轮续单')
+  requireState(!maxRounds || Number(maxRounds) === context.maxRounds, '续单必须沿用首轮上限')
+  requireState(context.round <= context.maxRounds, '本次尝试已到轮次上限')
+  checkParent(context, from, current)
   return context
 }
 

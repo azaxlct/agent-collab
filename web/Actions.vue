@@ -3,6 +3,7 @@ import { computed, nextTick, ref } from 'vue'
 import { X, AlertCircle, ArrowRight } from '@lucide/vue'
 import type { Action, Board, Command, MaterialCommand, Role, Task, TaskContext } from '../shared/model.ts'
 import { hasFileProblem, role } from './board'
+import { followupContext, supplementGuidance } from '../shared/rounds.ts'
 
 const props = defineProps<{
   board: Board
@@ -118,7 +119,8 @@ const info = computed(() => ['folder', 'problems'].includes(mode.value))
 
 async function show(which: Modal, task?: Task, fileKey?: string) {
   if (dialog.value?.open || props.saving) return
-  if (which === 'create' && task && (!task.context || !task.resultHash)) return
+  const followup = which === 'create' && task ? followupContext(task) : undefined
+  if (which === 'create' && task && !followup) return
   mode.value = which
   target.value = task
   atRevision.value = props.board.revision
@@ -131,14 +133,7 @@ async function show(which: Modal, task?: Task, fileKey?: string) {
     title.value = body.value = ''
     from.value = task?.from ?? 'dot'
     linked.value = !!task
-    context.value = task?.context ? {
-      ...task.context,
-      round: task.context.round + 1,
-      parentId: task.id,
-      parentResultHash: task.resultHash ?? undefined,
-      kind: task.status === 'returned' ? 'supplement' : 'review',
-      materialVersion: task.status === 'returned' ? '' : task.context.materialVersion
-    } : { projectId: '', externalId: '', attemptId: '', materialVersion: '', round: 1, maxRounds: 3 }
+    context.value = followup ?? { projectId: '', externalId: '', attemptId: '', materialVersion: '', round: 1, maxRounds: 3 }
   }
   await nextTick()
   dialog.value?.showModal()
@@ -221,7 +216,7 @@ async function submit() {
               上一轮「{{ target.title }}」 · {{ target.id }}</p>
             <p v-if="target.status === 'returned'" class="reason">退补要求 · {{ target.reason }}</p>
           </template>
-          <p v-if="target?.status === 'returned'">沿用原方向 · {{ role[target.from] }} → {{ role[target.to] }}</p>
+          <p v-if="target?.status === 'returned'">沿用原方向 · {{ role[target.from] }} → {{ role[target.to] }}。{{ supplementGuidance }}</p>
           <fieldset v-else>
             <legend>交接方向</legend>
             <div class="routes">

@@ -81,13 +81,14 @@ export function resultDigest(t: Task, result: string) {
   return hash({ id: t.id, inputHash: t.inputHash, materialHash: t.materials?.materialHash, result })
 }
 
-// Linked IDs bind records, but the signer can only see this round's files.
-export const supplementGuidance = '补正正文须写明获准的缺项、必要前提、排除条件和验收依据。关联摘要不会带入上轮题面，不要复制私有预期或备注。'
-
 export function correctionInstruction(t: Task) {
-  return t.context?.parentExpectedHash
-    ? '仅补正文获准缺项，引用输入中 context.parentId 和 parentExpectedHash 对应的原预期。不得重写预期或声称重新独立推导。本轮若缺少影响判断的前提、无法确认本人、预期或覆盖范围，停下说明缺口，不能自行打开旧文件。'
+  // A new independent review following a return must still derive its own expectation.
+  if (t.context?.kind !== 'supplement' || t.materials?.independent) return ''
+  const lock = t.context.parentExpectedHash
+    ? '引用输入中 context.parentId 和 parentExpectedHash 对应的原预期。不得重写预期或声称重新独立推导。无法确认本人、预期或覆盖范围时停止。'
     : ''
+  return '仅补正本轮正文获准的缺项，遵守明示前提、排除条件和验收依据。' + lock +
+    '本轮若缺少影响判断的前提，停止并说明缺口，不能自行打开旧文件或增设条件。'
 }
 
 export function request(id: string, data: Record<string, unknown>, context?: TaskContext, packageId?: string) {

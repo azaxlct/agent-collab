@@ -249,13 +249,18 @@ test('退补后按原版本恢复丢失文件，不重置退补起点，下一�
   assert.doesNotMatch(JSON.stringify(trace), /private-/)
   const context = { ...task.context, round: 2, kind: 'supplement', materialVersion: 'v2',
     parentId: 'a', parentResultHash: f.current().resultHash }
-  f.issue({ op: 'create-linked', id: 'b', from: 'dot', body: '补齐', title: '再核', context })
+  f.issue({ op: 'pack', id: 'b', from: 'dot', body: '补齐', title: '再核', context,
+    materials: { independent: false, files: [question] } })
   t.mock.timers.tick(60_000)
   const follow = f.trace()
   assert.equal(follow.matches[0].supplement?.outcome, 'round-created')
   assert.equal(follow.matches[0].supplement?.durationMs, 180_000)
   assert.equal(follow.current?.status, 'pending')
   assert.equal(follow.current?.waitingMs, 60_000)
+  f.issue({ op: 'action', id: 'b', action: 'prepare', version: 1 })
+  const prompt = f.board().tasks.find(t => t.id === 'b')!.prompt
+  assert.match(prompt, /前提.*排除条件.*停止/)
+  assert.doesNotMatch(prompt, /private-|parentExpectedHash|a\.input\.json/)
 })
 
 test('批量写入中断后按文件确认，暂停或撤回不发布，已公布后删除的文件须人工恢复', t => {

@@ -8,6 +8,8 @@ import test, { type TestContext } from 'node:test'
 import { promisify } from 'node:util'
 import { serve } from '../server/http.ts'
 import { Queue } from '../server/queue.ts'
+import { attention } from '../shared/attention.ts'
+import { report } from '../server/report.ts'
 
 const draft = { op: 'create', id: 'Review', from: 'dot', title: '核对逆序', body: '逆序写出 a73q' }
 const answer = 'q37a'
@@ -187,9 +189,12 @@ test('签收原稿绑定首次登记时的共享区，迁移后同号同内容�
   f.action('hold', '提交前中断')
   f.reopen(() => renameSync(moved, original))
   const before = f.task()
+  assert.equal(before.receiptDraftBlocked, 'folder-unverified')
+  assert.doesNotMatch(attention(f.board(), before, Date.now()).next, /按原稿恢复/)
   assert.throws(() => f.resumeReceipt(proof), /共享目录/)
   assert.deepEqual(f.task(), before)
   f.reopen(() => renameSync(original, moved), moved)
+  assert.equal(f.task().receiptDraftBlocked, undefined)
   assert.equal(f.resumeReceipt(proof).receiptDelivery, 'review')
   assert.equal(f.verify().receiptDelivery, 'verified')
 })
@@ -203,6 +208,7 @@ test('点击前被打断的签收请求只允许复核原稿一次，不再填�
   f.action('hold', '点击前停止')
   f.reopen()
   const saved = f.task()
+  assert.match(attention(f.board(), saved, Date.now()).next, /按原稿恢复/)
   for (const bad of [{ ownerConfirmed: false }, { confirmedUnsent: false }, { inputHash: '' },
     { resultHash: '' }, { input: 'empty' }, { input: 'draft' }, { idle: false }, { target: 'muse' },
     { unchanged: false }, { needsApproval: true }, { background: false }]) {
@@ -221,7 +227,39 @@ test('点击前被打断的签收请求只允许复核原稿一次，不再填�
   assert.equal(f.verify().receiptDelivery, 'verified')
   f.action('hold', '再次中断')
   f.reopen()
+  assert.equal(f.task().receiptDraftBlocked, 'already-rechecked')
+  assert.match(attention(f.board(), f.task(), Date.now()).next, /已用/)
   assert.throws(() => f.resumeReceipt(proof))
+})
+
+test('签收原稿中断时先提示本人审核，普通文本单回执在写也立即列入待办', t => {
+  const f = setup(t)
+  f.result()
+  f.gate()
+  f.verify()
+  f.action('approval', 'dot')
+  assert.match(attention(f.board(), f.task(), Date.now()).next, /审核/)
+  const g = setup(t)
+  g.result()
+  g.gate()
+  g.verify()
+  const sent = g.action('receipt-sent')
+  const inbox = () => {
+    const reportData = report(g.board(), 'inbox', '', {})
+    if (!('tasks' in reportData)) throw new Error('缺少待办')
+    return reportData.tasks
+  }
+  assert.deepEqual(inbox(), [])
+  const part = join(g.board().folder, draft.id + '.receipt.part')
+  writeFileSync(part, '在途')
+  g.scan()
+  assert.equal(inbox()[0].pendingWrite, true)
+  assert.equal(inbox()[0].attention.owner, 'operator')
+  assert.equal(g.task().version, sent.version)
+  rmSync(part)
+  g.scan()
+  assert.deepEqual(inbox(), [])
+  assert.deepEqual(g.task(), sent)
 })
 
 test('未核对、已经发送、已有回执或正在写入时均不接受原稿恢复', (t) => {

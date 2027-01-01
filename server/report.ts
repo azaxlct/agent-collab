@@ -81,6 +81,7 @@ function details(t: Task, notes: boolean) {
   return {
     id, version, from, to, status, previous, context, createdAt, updatedAt, expiresAt,
     inputHash, resultHash, receiptDelivery, resumedUnstarted, activity, holdInfo,
+    ...(t.receiptDraftBlocked && { receiptDraftBlocked: t.receiptDraftBlocked }),
     ...(t.materials && { packageId: t.packageId, materials: materialDetails(t.materials, notes) }),
     ...((t.materials || t.pendingWrite) && { pendingWrite: !!t.pendingWrite }),
     decision: status === 'accepted' ? 'accept' : status === 'rejected' ? 'reject' : null,

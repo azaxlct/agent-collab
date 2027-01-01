@@ -105,10 +105,14 @@ export function attention(board: Board, t: Task, now: number): Attention {
   if (board.paused) return step('请先核对全局暂停原因，再决定是否恢复投递。', '不要重发或自行解除单条暂停。')
   if (t.status === 'held') {
     if (t.heldDecision) return step('本人核对原件后继续，暂存决定将生效。', '不要再次签收。')
-    if (t.receiptDelivery === 'verified')
-      return step('核对原会话和签收原稿，确认未点击后按原稿恢复流程处理。', '不要重填或重复提交。')
     if (t.holdInfo?.approval)
       return step('回原会话完成人工审核，再核对原单并确认继续。', '不要重复投递或代替本人审批。')
+    if (t.receiptDraftBlocked)
+      return step(t.receiptDraftBlocked === 'already-rechecked'
+        ? '签收原稿复核机会已用，请本人核对原会话和回执。'
+        : '无法确认原稿的共享目录，请本人核对原会话和原件。', '保留暂停，不要重填或再次提交。')
+    if (t.receiptDelivery === 'verified')
+      return step('核对原会话和签收原稿，确认未点击且本人同意后按原稿恢复流程处理。', '不要重填或重复提交。')
     return step('核实阻塞已解除并获准后，按原单继续。', '不要清除草稿、重新建单或重发。')
   }
   if (t.status === 'returned')

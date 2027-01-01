@@ -99,7 +99,7 @@ export class Queue {
     }
     requirePortableId(id)
     if (pack) {
-      requireState(!this.#db.settings().paused && !this.#blocked(id) && !this.#writeInProgress(id),
+      requireState(!this.#db.settings().paused && !this.#blocked(id),
         '工作区暂停或已存在同号文件，请先核对')
     }
     if (context) {
@@ -112,9 +112,12 @@ export class Queue {
         throw new Conflict('本轮已有任务，请核对原编号 ' + duplicate.task.id)
       }
       if (context.round > 1) requireState(!this.#db.settings().paused, '工作区已暂停，不能创建下一轮')
-      requireState(!this.#blocked(id) && !this.#writeInProgress(id), '存在同号文件或工作区异常，请先核对')
       this.#checkParent(context, base.from)
     }
+    // Identical text tasks can have identical hashes in different workspaces.
+    // A reply already here before creation cannot belong to this new task.
+    requireState(!this.#blocked(id) && !this.exchange.hasReplyFiles(id),
+      '存在同号回件、在途写入或工作区异常，请先核对原件和工作区备份')
     const now = this.#now()
     const path = join(this.exchange.folder, id)
     requireState(!existsSync(path + '.input.json'), '已有输入原件但缺少对应任务，请先核对工作区备份')
@@ -269,6 +272,12 @@ export class Queue {
     if (text || row.task.version !== armed?.version) this.#armed = undefined
     if (text) this.#hold(row, text)
   }
+  // Only expose the reason a draft cannot be reused. The original path
+  // stays private and a clean record never proves the operator did not click.
+  #receiptDraftBlock(row: Entry): Task['receiptDraftBlocked'] {
+    if (row.receiptRechecked) return 'already-rechecked'
+    if (row.receiptFolder !== directoryKey(this.exchange.folder)) return 'folder-unverified'
+  }
   #assist(data: Record<string, unknown>, listening: boolean) {
     const id = taskId(data.id),
       row = this.#db.get(id)
@@ -285,7 +294,7 @@ export class Queue {
     if (recheck) {
       requireState(
         t.status === 'held' && t.previous === 'receipt' && t.receiptDelivery === 'verified' &&
-          !!t.resultHash && !row.stagedReceipt && !row.receiptRechecked,
+          !!t.resultHash && !row.stagedReceipt,
         '仅可复核一次在点击前中断、未提交且无回执的签收原稿'
       )
     } else if (resume) {
@@ -344,7 +353,9 @@ export class Queue {
       requireState(observed.confirmedUnsent === true, '须确认从未点击提交且原会话没有对应消息')
       requireState(observed.resultHash === t.resultHash, '请核对原单结果摘要')
       // Input and result hashes survive a move, but the draft names an absolute path.
-      requireState(row.receiptFolder === directoryKey(this.exchange.folder),
+      const block = this.#receiptDraftBlock(row)
+      requireState(block !== 'already-rechecked', '签收原稿复核机会已用，请保留原单并核对原会话')
+      requireState(block !== 'folder-unverified',
         '签收原稿的共享目录已变化或无法核实，请保留原单并核对原会话')
       requireState(!this.#writeInProgress(id), '同号文件正在写入或状态不明，禁止继续')
     }
@@ -528,6 +539,10 @@ export class Queue {
         this.#db.save(row, false)
       }
       if (!row.inputPublished) {
+        // Publication may have succeeded just before a crash. In that case
+        // publish compares the existing input before accepting offline replies.
+        requireState(names.has(input) || !this.exchange.hasReplyFiles(id),
+          '首次发布输入前已有同号回件或在途写入，请先核对原件和工作区备份')
         this.exchange.publish(input, inputText(t))
         row.inputPublished = true
         this.#db.save(row, false)
@@ -694,18 +709,20 @@ export class Queue {
     const problems = Array.from(this.#issues, ([file, reason]) => ({ file, reason }))
     const tasks = this.#db
       .load()
-      .map(({ task, stagedReceipt, publishing }) => {
+      .map(row => {
+        const { task, stagedReceipt, publishing } = row
         // A restored workspace must never point an operator at the old copy.
         const prefix = join(this.exchange.folder, taskId(task.id))
         task.inputFile = prefix + '.input.json'
         task.resultFile = prefix + '.result.json'
         if (task.status === 'held' && stagedReceipt) task.heldDecision = stagedReceipt
-        if (
-          task.status === 'review' && !paused && listening &&
-          !this.#blocked(task.id) && !this.#writeInProgress(task.id)
-        )
+        if (task.status === 'held' && task.receiptDelivery === 'verified' && !stagedReceipt) {
+          const block = this.#receiptDraftBlock(row)
+          if (block) task.receiptDraftBlocked = block
+        }
+        if (!this.#issues.has('工作区') && this.#writeInProgress(task.id)) task.pendingWrite = true
+        if (task.status === 'review' && !paused && listening && !this.#blocked(task.id) && !task.pendingWrite)
           task.prompt = task.materials ? instructions(task) : assignment(task)
-        if ((task.context || task.materials) && this.#writeInProgress(task.id)) task.pendingWrite = true
         publicMaterials(task, publishing)
         return task
       })

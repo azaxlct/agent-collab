@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { parseDraft } from '../server/context.ts'
+import { checkParent, parseDraft } from '../server/context.ts'
+import { followupContext } from '../shared/rounds.ts'
 import { Conflict, Invalid } from '../server/protocol.ts'
 import { Queue } from '../server/queue.ts'
 import { report } from '../server/report.ts'
@@ -144,11 +145,37 @@ test('收件、认领和开始处理须由接收角色依次登记，重启后�
   assert.equal(task('one').status, 'sent')
 })
 
+test('普通补正后的复核与连续退补只引用紧邻结果，不传递祖先的锁定预期', t => {
+  const f = fixture(t)
+  f.create('two')
+  f.deliver('two', '补正结果')
+  const context = { ...first, round: 2, materialVersion: 'v2', kind: 'supplement' as const,
+    parentId: 'one', parentResultHash: 'a'.repeat(64), parentExpectedHash: 'b'.repeat(64) }
+  for (const status of ['returned', 'accepted'] as const) {
+    const parent = { ...f.task('two'), status, context }
+    const next = followupContext(parent)!
+    assert.equal(next.materialVersion, status === 'returned' ? '' : 'v2')
+    if (status === 'returned') next.materialVersion = 'v3'
+    assert.deepEqual(next, { ...first, materialVersion: status === 'returned' ? 'v3' : 'v2', round: 3,
+      parentId: 'two', parentResultHash: parent.resultHash, kind: status === 'returned' ? 'supplement' : 'review' })
+    const from = status === 'returned' ? 'dot' : 'muse'
+    const checked = parseDraft(JSON.stringify({ ...draft, from, context: next }))
+    checkParent(checked.context!, from, parent)
+    assert.throws(() => checkParent({ ...next, parentExpectedHash: context.parentExpectedHash }, from, parent), rejected)
+    assert.equal(parent.context.parentExpectedHash, 'b'.repeat(64))
+  }
+})
+
 test('三轮串行交接保留首份交付、退补原因和补件，暂停重启后可反向复核，不能分叉或越限', (t) => {
   const { task, file, board, create, act, deliver, restart } = fixture(t)
   const handoff = (id: string, result: string) => {
     assert.equal(task(id).status, 'pending')
     act(id, 'prepare')
+    const { prompt, context } = task(id)
+    if (context?.kind === 'supplement') {
+      assert.match(prompt, /前提.*排除条件.*停止/)
+      assert.doesNotMatch(prompt, /补第二段|one\.input|parentExpectedHash/)
+    } else assert.doesNotMatch(prompt, /补正/)
     act(id, 'sent')
     deliver(id, result)
   }

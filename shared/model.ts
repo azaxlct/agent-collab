@@ -59,6 +59,7 @@ export interface Task {
   heldDecision?: { decision: 'accept' | 'reject'; reason: string }
   resumedUnstarted?: boolean
   receiptDelivery?: 'review' | 'verified' | 'sent'
+  receiptDraftBlocked?: 'already-rechecked' | 'folder-unverified'
   reason: string
   createdAt: number
   updatedAt: number
