@@ -69,7 +69,8 @@ export function snapshot(app: App, reminders?: Reminders): Instance {
 
 // Only the SQLite writer may replace stale control files. Windows uses an
 // authenticated loopback socket rather than a network-addressable named pipe.
-export async function manage(app: App, home: string, reminders?: Reminders) {
+export async function manage(app: App, home: string, reminders?: Reminders,
+  qa?: { key: string; freeze: () => void }) {
   const dir = enter(home)
   if (!dir) throw new Error('无法找到工作区私有目录')
   const auth = windows ? { hello: nonce(), token: nonce() } : undefined
@@ -78,7 +79,7 @@ export async function manage(app: App, home: string, reminders?: Reminders) {
   const server = createServer((client) => {
     client.on('error', () => client.destroy())
     client.setTimeout(5000, () => client.destroy())
-    const report = () => client.write(JSON.stringify({ protocol, ...snapshot(app, reminders) }) + '\n')
+    const report = () => client.write(JSON.stringify({ protocol, ...snapshot(app, reminders), qaKey: qa?.key }) + '\n')
     let pending = auth
     if (pending) client.write(pending.hello + '\n')
     else report()
@@ -128,6 +129,9 @@ export async function manage(app: App, home: string, reminders?: Reminders) {
   app.onStopping(() => {
     reminders?.close()
     server.close()
+    // Freeze before the watcher and queue close. A diagnostic failure must
+    // never keep a test running after the operator has requested a stop.
+    try { qa?.freeze() } catch { /* qa end reports a missing snapshot */ }
     // Remove only our own marker before releasing the writer lock.
     if (auth) {
       try {
@@ -157,7 +161,8 @@ export function matchesExplicit(config: Config, instance: Instance) {
   }, instance)
 }
 
-export async function inspect(config: Config, request: boolean | 'codex' = false): Promise<Instance | { running: false }> {
+export async function inspect(config: Config, request: boolean | 'codex' = false,
+  qaKey?: string): Promise<Instance | { running: false }> {
   const dir = enter(config.home)
   if (!dir) return missing()
   const auth = windows ? endpoint(dir) : undefined
@@ -195,7 +200,9 @@ export async function inspect(config: Config, request: boolean | 'codex' = false
     if (info.protocol !== protocol || info.running !== true || typeof info.exchange !== 'string' ||
         !/^http:\/\/127\.0\.0\.1:\d+$/.test(info.url))
       throw new Error('无法识别工作区服务')
-    const { protocol: _, ...instance } = info
+    const { protocol: _, qaKey: actualKey, ...instance } = info
+    if (qaKey && (actualKey !== qaKey || !matches(config, instance)))
+      throw new Error('无法核实本次 QA 专用实例，未操作其他服务')
     if (!request) return instance
     if (request === 'codex') {
       if (!instance.bark || !matchesExplicit(config, instance)) return instance

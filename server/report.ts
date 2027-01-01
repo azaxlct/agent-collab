@@ -185,15 +185,15 @@ function currentStep(board: Board, t: Task, log: Diagnostics | undefined, now: n
   }
 }
 
-export function report(board: Board, verb: string, key: string, options: QueryOptions):
+export function report(board: Board, verb: string, key: string, options: QueryOptions, now = Date.now()):
   ReturnType<typeof snapshot> | { markdown: string } {
-  const data = snapshot(board, verb, key, options)
+  const data = snapshot(board, verb, key, options, now)
   if (verb === 'export' && options.format === 'markdown' && 'history' in data)
     return { markdown: markdown(data) }
   return data
 }
 
-function snapshot(board: Board, verb: string, key: string, options: QueryOptions) {
+function snapshot(board: Board, verb: string, key: string, options: QueryOptions, now: number) {
   const { revision, paused, listening, problems, tasks } = board
   const state = { revision, paused, listening, issues: problems.length }
   const next = new Map<string, string>()
@@ -204,7 +204,6 @@ function snapshot(board: Board, verb: string, key: string, options: QueryOptions
       p.file.toLowerCase().startsWith(task.id.toLowerCase() + '.'))
   })
   if (verb === 'inbox') {
-    const now = Date.now()
     const pending = tasks.flatMap(t => {
       const step = attention(board, t, now)
       return step.needed ? [{ ...item(t, false), approval: t.holdInfo?.approval,
@@ -226,7 +225,6 @@ function snapshot(board: Board, verb: string, key: string, options: QueryOptions
     }
     if (!project || !attempt) throw new Error('--trace 需要 --project-id、--external-id 和 --attempt-id')
     if (!board.diagnostics) throw new Error('服务不支持追溯，请先核对工作台版本')
-    const now = Date.now()
     const logs = new Map(board.diagnostics.map(d => [d.id, d.log]))
     const notes = options.notes === true
     const matches = rounds.map((t, index) => {

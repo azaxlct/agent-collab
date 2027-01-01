@@ -91,7 +91,8 @@ async function checkWorkspace(home: string, exchange: string) {
 export async function preflight(
   home: string,
   exchange: string,
-  dist = fileURLToPath(new URL('../dist/', import.meta.url))
+  dist = fileURLToPath(new URL('../dist/', import.meta.url)),
+  headless = false
 ): Promise<Check[]> {
   const checks: Check[] = []
   const [major, minor] = process.versions.node.split('.').map(Number)
@@ -110,13 +111,15 @@ export async function preflight(
   } catch {
     checks.push({ name: 'dependencies', ok: false, message: '服务依赖加载失败，请检查 Node.js 并执行 npm ci --ignore-scripts' })
   }
-  let built = false
-  try {
-    built = checkBuild(dist)
-  } catch {
-    // 缺少文件和文件不可读都需要重新检查构建产物。
+  if (!headless) {
+    let built = false
+    try {
+      built = checkBuild(dist)
+    } catch {
+      // 缺少文件和文件不可读都需要重新检查构建产物。
+    }
+    checks.push({ name: 'build', ok: built, message: built ? '工作台页面与资源可用' : '页面或资源不可用，请执行 npm run build' })
   }
-  checks.push({ name: 'build', ok: built, message: built ? '工作台页面与资源可用' : '页面或资源不可用，请执行 npm run build' })
   try {
     checks.push({ name: 'workspace', ok: true, message: await checkWorkspace(home, exchange) })
   } catch (error) {

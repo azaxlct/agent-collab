@@ -10,6 +10,9 @@ type BoardEvents = EventEmitter & { state(): Board; reconcile(): void }
 export type BarkConfig = { seconds: number } & (
   { dryRun: true; repo?: never } | { dryRun?: false; repo: string }
 )
+export function sameBarkConfig(a?: BarkConfig, b?: BarkConfig) {
+  return a?.repo === b?.repo && a?.dryRun === b?.dryRun && a?.seconds === b?.seconds
+}
 type Source = Role | 'codex' | 'workspace'
 type Notice = { kind: 'review' | 'blocked'; source: Source }
 type Delivery = Notice & { at: number; state: 'unconfirmed' | 'dispatched' | 'simulated'; runId?: string }

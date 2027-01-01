@@ -62,10 +62,10 @@ export async function observeClients() {
     }
     return JSON.stringify(observations)
   }
-  return readObservation()
+  return readShortInput()
 }
 
-export async function readObservation() {
+export async function readShortInput() {
   const timeout = setTimeout(() => process.stdin.destroy(), 5000)
   let raw = ''
   try {

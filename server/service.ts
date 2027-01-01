@@ -3,6 +3,7 @@ import { EventEmitter, once } from 'node:events'
 import { Queue } from './queue.ts'
 import type { Board } from '../shared/model.ts'
 import { Conflict } from './protocol.ts'
+import type { Attempt } from './context.ts'
 
 export class Service extends EventEmitter {
   readonly #queue: Queue
@@ -13,9 +14,9 @@ export class Service extends EventEmitter {
   #queued?: NodeJS.Immediate
   #closed = false
   #ready = false
-  constructor(root: string, exchange?: string) {
+  constructor(root: string, exchange?: string, attempt?: Attempt) {
     super()
-    this.#queue = new Queue(root, Date.now, exchange)
+    this.#queue = new Queue(root, Date.now, exchange, attempt)
     this.#watcher = watch(this.#queue.exchange.folder, {
       backend: 'native',
       depth: 0,

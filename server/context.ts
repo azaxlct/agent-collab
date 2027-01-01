@@ -45,7 +45,9 @@ export function parseDraft(raw: string) {
   return validateDraft(parseUniqueJson(raw))
 }
 
-export function sameAttempt(a: TaskContext, b: Pick<TaskContext, 'projectId' | 'externalId' | 'attemptId'>) {
+export type Attempt = Pick<TaskContext, 'projectId' | 'externalId' | 'attemptId'>
+
+export function sameAttempt(a: TaskContext, b: Attempt) {
   return a.projectId === b.projectId && a.externalId === b.externalId && a.attemptId === b.attemptId
 }
 

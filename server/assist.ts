@@ -3,7 +3,7 @@
 import { once } from 'node:events'
 import { get } from 'node:http'
 import { createInterface } from 'node:readline'
-import { readObservation } from './clients.ts'
+import { readShortInput } from './clients.ts'
 import { canComplete, hasFileProblem } from '../shared/attention.ts'
 import type { Board, Task } from '../shared/model.ts'
 import { content, decisionReasonLimit, parseUniqueJson, taskId } from './protocol.ts'
@@ -28,7 +28,7 @@ function summary({ paused, listening, problems, tasks }: Board) {
   }
 }
 
-async function snapshot(origin: string, trace = false): Promise<Board> {
+export async function snapshot(origin: string, trace = false): Promise<Board> {
   const response = await fetch(origin + (trace ? '/api/state?trace=1' : '/api/state'), {
     redirect: 'error',
     signal: AbortSignal.timeout(5000)
@@ -173,7 +173,7 @@ export async function assist(args: string[], port: number, options: QueryOptions
   if (gate || verify || resume) {
     let facts: unknown
     try {
-      facts = parseUniqueJson(observation === '-' ? await readObservation() : observation)
+      facts = parseUniqueJson(observation === '-' ? await readShortInput() : observation)
     } catch {
       facts = null
     }

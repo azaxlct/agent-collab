@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
 import { isUtf8 } from 'node:buffer'
 import { Service } from './service.ts'
+import type { Attempt } from './context.ts'
 import { Conflict, Invalid, object, parseUniqueJson } from './protocol.ts'
 
 const web = fileURLToPath(new URL('../dist/', import.meta.url))
@@ -43,7 +44,7 @@ async function readCommand(req: IncomingMessage, packageUpload: boolean) {
   return parseUniqueJson(bytes.toString())
 }
 
-export async function serve(root: string, port = 47831, exchange?: string) {
+export async function serve(root: string, port = 47831, exchange?: string, attempt?: Attempt) {
   let service: Service | undefined
   const instance = randomUUID()
   let beforeClose: (() => void) | undefined
@@ -157,7 +158,7 @@ export async function serve(root: string, port = 47831, exchange?: string) {
     // files. A separate preflight check cannot eliminate a concurrent bind.
     server.listen(port, '127.0.0.1')
     await once(server, 'listening')
-    const active = new Service(root, exchange)
+    const active = new Service(root, exchange, attempt)
     service = active
     active.on('change', () => {
       for (const res of clients) ping(res)

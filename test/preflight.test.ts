@@ -38,6 +38,22 @@ test('首次自检不创建工作区，缺失构建文件时指出修复命令',
   assert.equal(fs.existsSync(home), false)
 })
 
+test('静默启动只跳过页面构建检查，工作区不完整时仍拒绝启动', async (t) => {
+  const { dist, home, exchange, db } = fixture(t)
+  fs.rmSync(dist, { recursive: true })
+  const regular = await preflight(home, exchange, dist)
+  assert.equal(regular.find((c) => c.name === 'build')?.ok, false)
+  const headless = await preflight(home, exchange, dist, true)
+  assert.deepEqual(headless, regular.filter((c) => c.name !== 'build'))
+  assert.ok(headless.every((c) => c.ok))
+  assert.equal(fs.existsSync(home), false)
+  new Queue(home).close()
+  fs.unlinkSync(db('relay'))
+  const broken = await preflight(home, exchange, dist, true)
+  assert.equal(broken.find((c) => c.name === 'workspace')?.ok, false)
+  assert.equal(fs.existsSync(db('relay')), false)
+})
+
 test('自检识别链接、未建目录的真实路径重叠及旧输入快照，不接收投件', async (t) => {
   const { home, exchange, root, check } = fixture(t)
   fs.mkdirSync(exchange, { recursive: true })

@@ -2,7 +2,9 @@ import { Command, CommanderError, Option } from 'commander'
 import { execaNode, getOneMessage, sendMessage } from 'execa'
 import manifest from '../package.json' with { type: 'json' }
 import { assist } from './assist.ts'
-import { inputSchema } from './pack.ts'
+import { inputSchema, readRequest } from './pack.ts'
+import { qaPrompts } from './qa-prompts.ts'
+import { freezeRun, lockQaStart, qaCommand, qaFile, qaTarget, type QaRun } from './qa-run.ts'
 import { openBoard } from './browser.ts'
 import { once } from 'node:events'
 import { lstatSync } from 'node:fs'
@@ -10,9 +12,10 @@ import { createServer } from 'node:net'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { clientChecks, observeClients } from './clients.ts'
+import { clientChecks, observeClients, readShortInput } from './clients.ts'
+import { parseUniqueJson } from './protocol.ts'
 import { inspect, manage, matches, matchesExplicit, snapshot, type Config } from './instance.ts'
-import { barkConfig, checkBark, Reminders } from './reminders.ts'
+import { barkConfig, checkBark, Reminders, sameBarkConfig } from './reminders.ts'
 import { preflight, type Check } from './preflight.ts'
 
 process.umask(0o077)
@@ -29,14 +32,19 @@ type Report = {
   bark?: ReturnType<Reminders['state']>
 }
 
-function config(): Config {
+function baseHome() {
   const home = process.env.COLLAB_HOME ?? join(homedir(), 'AgentCollab')
   if (!isAbsolute(home)) throw new Error('COLLAB_HOME 必须是绝对路径')
+  return resolve(home)
+}
+
+function config(): Config {
+  const home = baseHome()
   const exchange = process.env.COLLAB_EXCHANGE ?? join(home, 'exchange')
   if (!isAbsolute(exchange)) throw new Error('COLLAB_EXCHANGE 必须是绝对路径')
   const value = process.env.COLLAB_PORT ?? '47831'
   if (!/^\d+$/.test(value) || Number(value) > 65535) throw new Error('COLLAB_PORT 必须是 0 至 65535 的整数')
-  return { home: resolve(home), exchange: resolve(exchange), port: Number(value) }
+  return { home, exchange: resolve(exchange), port: Number(value) }
 }
 
 async function portCheck(port: number): Promise<Check> {
@@ -70,10 +78,10 @@ async function checkWriter(home: string) {
   }
 }
 
-async function run(verb: string, cfg: Config, raw?: string, dryRun = false): Promise<Report> {
+async function run(verb: string, cfg: Config, raw?: string, dryRun = false, qa?: QaRun): Promise<Report> {
   const supervised = raw !== undefined
-  const state = await inspect(cfg, verb === 'stop')
-  if (!state.running) await checkWriter(cfg.home)
+  const state = await inspect(cfg, verb === 'stop', qa?.key)
+  if (!state.running && !qa) await checkWriter(cfg.home)
   if (verb === 'status' || verb === 'stop') {
     if (state.running && !matchesExplicit(cfg, state))
       return { ...state, ok: false, error: '工作区实际端口或共享目录与传入配置不符' }
@@ -81,11 +89,12 @@ async function run(verb: string, cfg: Config, raw?: string, dryRun = false): Pro
   }
 
   const bark = barkConfig(process.env.COLLAB_BARK_REPO, process.env.COLLAB_BLOCKED_AFTER, dryRun)
-  const checks = await preflight(cfg.home, cfg.exchange)
+  if (!qa && verb !== 'doctor' && lstatSync(qaFile(cfg.home), { throwIfNoEntry: false }))
+    throw new Error('QA 专用工作区只能以原单和尝试号通过 qa start 启动')
+  const checks = await preflight(cfg.home, cfg.exchange, undefined, !!qa)
   // A plain doctor may inspect an existing instance. Starting without alerts
   // must never silently reuse a process that sends real notifications.
-  if (state.running && (verb !== 'doctor' || bark) &&
-      (bark?.repo !== state.bark?.repo || bark?.dryRun !== state.bark?.dryRun || bark?.seconds !== state.bark?.seconds))
+  if (state.running && (verb !== 'doctor' || bark) && !sameBarkConfig(bark, state.bark))
     checks.push({ name: 'bark', ok: false, message: '运行中的提醒配置不同，请核对原实例，按需停止再重开' })
   else if (bark) checks.push(await checkBark(bark))
   if (state.running) {
@@ -107,27 +116,45 @@ async function run(verb: string, cfg: Config, raw?: string, dryRun = false): Pro
 
   // Import only after reporting missing runtime dependencies and assets.
   const { serve } = await import('./http.ts')
-  const app = await serve(cfg.home, cfg.port, cfg.exchange)
+  const lock = qa && lockQaStart(cfg.home, qa)
+  let active: Awaited<ReturnType<typeof serve>> | undefined
   try {
+    if (qa) {
+      const existing = await inspect(cfg, false, qa.key)
+      if (existing.running) return { ...report, ...existing, ok: existing.listening, started: false }
+      await checkWriter(cfg.home)
+    }
+    const app = await serve(cfg.home, cfg.port, cfg.exchange, qa && {
+      projectId: 'yakusokux-qa', externalId: qa.taskId, attemptId: qa.runId
+    })
+    active = app
     if (!app.service.state().listening) throw new Error('监听未就绪，请核对工作区')
     const reminders = bark && new Reminders(cfg.home, bark)
-    const stop = await manage(app, cfg.home, reminders)
+    const stop = await manage(app, cfg.home, reminders, qa && {
+      key: qa.key, freeze: () => freezeRun(cfg.home, qa, app.service.trace())
+    })
+    lock?.confirm()
     const close = () => void stop().catch(() => { process.exitCode = 1 })
     process.once('SIGINT', close)
     process.once('SIGTERM', close)
     return { ...report, ...snapshot(app, reminders), started: true }
   } catch (error) {
-    await app.close()
+    if (active) {
+      lock?.close()
+      await active.close()
+    }
     throw error
-  }
+  } finally { lock?.close() }
 }
 
 // Wait for the child's actual post-listen response. A successful spawn alone
 // cannot tell the caller whether the workspace lock and HTTP bind succeeded.
-async function background(raw: string | undefined, dryRun: boolean) {
+async function background(raw: string | undefined, dryRun: boolean, qa?: { cfg: Config; run: QaRun }) {
   const child = execaNode(fileURLToPath(import.meta.url), ['run'], {
     detached: true, windowsHide: true, stdio: 'ignore', nodeOptions: [],
-    env: { COLLAB_CHILD: '1' }, ipcInput: { raw: raw ?? null, dryRun }, reject: false
+    env: { COLLAB_CHILD: '1', ...(qa && { COLLAB_HOME: qa.cfg.home, COLLAB_EXCHANGE: qa.cfg.exchange,
+      COLLAB_PORT: '0', COLLAB_OPEN: '0' }) },
+    ipcInput: { raw: raw ?? null, dryRun, qa: qa?.run }, reject: false
   })
   const deadline = setTimeout(() => child.kill(), 20_000)
   try {
@@ -166,16 +193,50 @@ const cli = new Command('agent-collab')
   .option('--home <path>', '工作区绝对路径')
   .option('--exchange <path>', '共享区绝对路径')
   .option('--port <number>', '本机端口，0 允许自动分配')
+  .option('--qa-run <taskId/runId>', '仅供 assist 选择 QA 专用工作区', (value, previous) => {
+    if (previous !== undefined) throw new Error('只能选择一个 QA 专用工作区')
+    return value
+  })
   .exitOverride()
   .configureOutput({ writeErr: () => {} })
-  .hook('preAction', () => {
-    const { home, exchange, port } = cli.opts()
+  .hook('preAction', (_, command) => {
+    const { home, exchange, port, qaRun } = cli.opts()
+    if (qaRun !== undefined && command.parent?.name() !== 'assist')
+      throw new Error('--qa-run 仅用于 assist，启停请用 qa 子命令')
+    if ((qaRun !== undefined || command.parent?.name() === 'qa') && (exchange !== undefined || port !== undefined))
+      throw new Error('QA 专用工作区自动选择共享区和端口，请勿混用 --exchange 或 --port')
     if (home !== undefined) process.env.COLLAB_HOME = home
     if (exchange !== undefined) process.env.COLLAB_EXCHANGE = exchange
     if (port !== undefined) process.env.COLLAB_PORT = port
   })
 
 cli.action(() => { cli.help() })
+
+const qa = cli.command('qa').description('按原单及尝试号管理独立测试，静默运行，停服后只读复盘')
+qa.action(() => { qa.help() })
+qa.command('prompts <file>').description('生成三段提示，不启动或投递。用 - 从标准输入读取公共 JSON')
+  .action(async (file: string) => {
+    const input = file === '-' ? parseUniqueJson(await readShortInput()) : readRequest(resolve(file))
+    console.log(JSON.stringify(qaPrompts(input)))
+  })
+for (const [verb, help] of Object.entries({
+  start: 'Dot 静默启动或接续同一次测试', status: '核对本轮服务与计划，不启动',
+  record: '登记原交接记录未覆盖的工程事件', end: 'Dot 封存本次记录并停止专用服务',
+  recap: '只读复盘本次测试，运行中读快照，结束后离线读封存记录'
+})) {
+  const command = qa.command(verb + ' <taskId> <runId>' + (verb === 'record' ? ' <file>' : '')).description(help)
+  if (verb === 'start') command.option('--plan-sha <sha>', '原单独立留存的访次计划摘要', (value, previous) => {
+    if (previous !== undefined) throw new Error('请只提供一份计划摘要')
+    return value
+  })
+  command.action(async () => {
+    const [taskId, runId, file] = command.args
+    const result = await qaCommand(baseHome(), verb, taskId, runId, {
+      planSha: command.opts().planSha, file: file && resolve(file)
+    }, (cfg, run) => background(undefined, false, { cfg, run }), checkWriter)
+    await output(result)
+  })
+}
 
 for (const [verb, help] of Object.entries({
   doctor: '仅检查环境', start: '自检并在后台启动', run: '自检并在当前终端运行',
@@ -302,17 +363,26 @@ for (const [spec, help] of Object.entries({
   if (command.name() === 'export')
     command.addOption(new Option('--format <type>', '输出格式').choices(['json', 'markdown']).default('json'))
   command.action(async () => {
-    const cfg = config()
+    const pair = cli.opts().qaRun
+    const target = pair === undefined ? undefined : qaTarget(baseHome(), pair)
+    const cfg = target?.cfg ?? config()
     // inspect may change cwd for a short Unix socket path.
     const args = [...command.args]
     const options = command.opts()
+    if (target && ['qa-draft', 'qa-apply', 'find'].includes(command.name())) {
+      if (options.externalId !== target.taskId || (options.attemptId && options.attemptId !== target.runId) ||
+        (options.projectId && options.projectId !== 'yakusokux-qa'))
+        throw new Error('请核对本次 QA 原单和尝试号')
+      if (target.planSha && options.scope?.startsWith('observe:') && options.planSha !== target.planSha)
+        throw new Error('访次计划摘要与本次 QA 启动时不符')
+    }
     if (['create', 'supply', 'expect'].includes(command.name()))
       args[args.length - 1] = resolve(args.at(-1)!)
     if (options.root !== undefined) {
       if (!options.root.trim()) throw new Error('需要明确指定材料目录')
       options.root = resolve(options.root)
     }
-    const state = await inspect(cfg)
+    const state = await inspect(cfg, false, target?.key)
     if (!state.running || !matchesExplicit(cfg, state)) throw new Error('请先用 status 核对工作区、端口和共享目录')
     const data = await assist([command.name(), ...args], Number(new URL(state.url).port), {
       ...options, workspace: { home: cfg.home, exchange: state.exchange }
@@ -323,10 +393,10 @@ for (const [spec, help] of Object.entries({
 
 async function main() {
   if (worker) {
-    const args = await getOneMessage() as { raw: string | null; dryRun: boolean }
+    const args = await getOneMessage() as { raw: string | null; dryRun: boolean; qa?: QaRun }
     if (typeof args?.dryRun !== 'boolean' || (args.raw !== null && typeof args.raw !== 'string'))
       throw new Error('启动参数不完整，未启动工作台')
-    return output(await run('run', config(), args.raw ?? undefined, args.dryRun))
+    return output(await run('run', config(), args.raw ?? undefined, args.dryRun, args.qa))
   }
   await cli.parseAsync()
 }

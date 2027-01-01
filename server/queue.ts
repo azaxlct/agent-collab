@@ -2,7 +2,7 @@ import { join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import type { ApprovalSource, Board, Role, Status, Task, TaskContext } from '../shared/model.ts'
-import { checkParent, sameAttempt, validateDraft } from './context.ts'
+import { checkParent, sameAttempt, validateDraft, type Attempt } from './context.ts'
 import { directoryKey, Exchange, requirePortableId } from './files.ts'
 import { Journal, type Entry } from './journal.ts'
 import { canComplete, canPrepare, hasReadActivity } from '../shared/attention.ts'
@@ -35,13 +35,15 @@ const phase = (t: Task) => t.previous ?? t.status
 
 export class Queue {
   readonly exchange: Exchange
+  readonly #attempt?: Attempt
   readonly #db: Journal
   readonly #now: () => number
   #issues = new Map<string, string>()
   // Kept only in memory. A restart, another change, or a second attempt
   // invalidates the opportunity to submit. The durable task stays in review.
   #armed?: { id: string; version: number; revision: number; at: number }
-  constructor(root: string, now = Date.now, exchange = resolve(root, 'exchange')) {
+  constructor(root: string, now = Date.now, exchange = resolve(root, 'exchange'), attempt?: Attempt) {
+    this.#attempt = attempt
     this.#now = now
     this.exchange = new Exchange(exchange)
     const storage = resolve(root, 'private')
@@ -59,6 +61,17 @@ export class Queue {
       throw new Error('共享目录已有输入快照，但任务库缺失。请先恢复完整工作区，不能重新导入。')
     }
     this.#db = new Journal(resolve(root, 'private'), now)
+    // A restored ledger may be internally valid yet belong to another run.
+    // Check before the first scan can publish an outstanding file.
+    if (attempt) {
+      try {
+        requireState(this.#db.load().every(({ task }) => task.context && sameAttempt(task.context, attempt)),
+          '任务账本与 QA 原单或尝试号不符，请核对同一时点的完整备份')
+      } catch (error) {
+        this.#db.close()
+        throw error
+      }
+    }
   }
   close() {
     this.#db.close()
@@ -84,6 +97,8 @@ export class Queue {
   }
   #add(id: string, data: Record<string, unknown>, source: string, context?: TaskContext,
     pack?: ReturnType<typeof preparePack> & { qaSupply?: Entry['qaSupply'] }) {
+    requireState(!this.#attempt || (context && sameAttempt(context, this.#attempt)),
+      '专用工作区只能关联本次 QA 原单和尝试号')
     const prior = this.#db.get(id)
     const base = request(id, data, context, pack ? prior?.task.packageId ?? randomUUID() : undefined)
     requireState(!context?.parentExpectedHash || !pack?.materials.independent,
@@ -660,6 +675,7 @@ export class Queue {
     for (const file of files) {
       if (!file.endsWith('.task.json')) continue
       try {
+        requireState(!this.#attempt, '专用工作区须用 assist 创建关联单，请先核对原单并移出未导入的任务文件')
         const id = taskId(file.slice(0, -'.task.json'.length))
         const data = parse(this.exchange.read(file), ['from', 'title', 'body'])
         this.#add(id, data, '从共享目录收到任务')

@@ -6,7 +6,7 @@ import { once } from 'node:events'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join, resolve, relative } from 'node:path'
+import { dirname, join, resolve, relative } from 'node:path'
 import { createInterface } from 'node:readline'
 import test, { type TestContext } from 'node:test'
 import { clientChecks } from '../server/clients.ts'
@@ -159,6 +159,182 @@ test('后台启动确认就绪，重复启动复用服务，停止只作用于�
   assert.equal(tasks[0].status, 'held')
   assert.equal(tasks[0].reason, '暂存')
   assert.deepEqual(readFileSync(join(inbox, 'a.input.json')), original)
+})
+
+test('QA 调用遇到较早的 Node 24 时只尝试已安装的固定版，并保留标准输入和退出码', async (t) => {
+  const { root, bin, home, env } = fixture(t)
+  const win = process.platform === 'win32'
+  const nvm = join(root, 'runtime directory')
+  const version = 'v' + readFileSync(join(root, '.nvmrc'), 'utf8').trim()
+  const target = win ? join(nvm, version) : join(nvm, 'versions', 'node', version, 'bin')
+  const request = JSON.stringify({ taskId: 'QA-0', runId: 'run', scope: '前台' })
+  const invoke = (input: string) => execaNode({
+    cwd: root, env: { ...env, NVM_HOME: nvm, NVM_DIR: nvm, COLLAB_NODE_RETRY: undefined },
+    input, reject: false, timeout: 10000, nodeOptions: [
+      '--input-type=module', '--eval', "Object.defineProperty(process.versions, 'node', {value:'24.1.0'}); await import('node:url').then(u=>import(u.pathToFileURL(process.argv[1])))"
+    ]
+  })(bin, ['qa','prompts','-'])
+  assert.equal((await invoke(request)).exitCode, 1)
+  mkdirSync(dirname(target), { recursive: true })
+  symlinkSync(dirname(process.execPath), target, win ? 'junction' : 'dir')
+  const good = await invoke(request)
+  assert.equal(good.exitCode, 0, good.stderr)
+  assert.match(JSON.parse(good.stdout).dot, /qa end QA-0 run/)
+  assert.equal((await invoke('{}')).exitCode, 1)
+  assert.equal(existsSync(home), false)
+})
+
+test('三段提示词不启动服务，QA 在无页面时按原单静默启停，停后只读复盘', async (t) => {
+  const { cli, root, home, env, dist, opens } = fixture(t)
+  const taskId = 'QA-1', runId = 'try.1', planSha = 'ab'.repeat(32)
+  const file = join(root, '私有请求.json')
+  const write = (value: object) => writeFileSync(file, JSON.stringify(value))
+  const qa = (verb: string, args: string[] = [], code = 0) =>
+    cli(['qa', verb, taskId, runId, ...args], code, { COLLAB_OPEN: undefined })
+  const assist = (args: string[], code = 0) => cli(['--qa-run', taskId + '/' + runId, 'assist', ...args], code)
+  const plan = ['--plan-sha', planSha]
+  const event = { id: 'read-1', actor: 'muse', event: 'blocked', reason: 'missing' }
+  write({ taskId, runId, scope: '双样本', planSha })
+  const prompts = await cli(['qa', 'prompts', file])
+  const stdin = (raw: string, code = 0) => cli(['qa', 'prompts', '-'], code, {}, raw)
+  const raw = readFileSync(file, 'utf8')
+  assert.deepEqual(await stdin(raw), prompts)
+  for (const bad of [raw.replace('{', '{"runId":"other",'), raw.replace('{', '{"answer":"private",'), '', ' '.repeat(4097) + raw])
+    assert.equal((await stdin(bad, 1)).ok, false)
+  assert.deepEqual(Object.keys(prompts).sort(), ['dot', 'muse', 'puse'])
+  assert.match(prompts.dot, /qa start QA-1 try\.1 --plan-sha/)
+  assert.match(prompts.muse, /qa status QA-1 try\.1/)
+  assert.doesNotMatch(prompts.puse, /agent-collab/i)
+  assert.equal(existsSync(home), false)
+  for (const verb of ['status', 'end']) assert.equal((await qa(verb, [], 1)).ok, false)
+
+  // Keep the ordinary instance alive while Dot starts and ends its own run.
+  const ordinary = await cli('start')
+  rmSync(dist, { recursive: true })
+  const started = await qa('start', plan)
+  let ended
+  try {
+    assert.ok(started.ok && started.running && started.started)
+    const status = await qa('status')
+    assert.ok(status.ok && status.running && status.home && status.exchange && status.url)
+    assert.equal(status.url, started.url)
+    assert.equal(status.planSha, planSha)
+    assert.notEqual(status.home, home)
+    assert.notEqual(status.exchange, env.COLLAB_EXCHANGE)
+    assert.notEqual(status.url, ordinary.url)
+    const reused = await qa('start', plan)
+    assert.equal(reused.started, false)
+    assert.equal(reused.url, status.url)
+    assert.equal((await qa('start', ['--plan-sha', 'c'.repeat(64)], 1)).ok, false)
+    assert.equal((await qa('status')).planSha, planSha)
+    assert.equal(existsSync(opens), false)
+    assert.match((await assist(['find', '--external-id', taskId, '--attempt-id', 'other'], 1)).error, /尝试号/)
+    assert.match((await assist(['qa-draft', 'a', 'b', '--root', root, '--external-id', taskId, '--attempt-id', runId,
+      '--projection-sha256', 'a'.repeat(64), '--scope', 'observe:live', '--from', 'muse',
+      '--material-version', 'v1', '--plan-sha', 'c'.repeat(64)], 1)).error, /计划摘要/)
+    assert.equal((await cli(['--qa-run', taskId + '/' + runId, 'stop'], 1)).ok, false)
+
+    const context = { projectId: 'yakusokux-qa', externalId: taskId, attemptId: runId,
+      materialVersion: 'v1', round: 1, maxRounds: 2 }
+    const draft = { from: 'dot', title: 'private-title', body: 'private-body' }
+    for (const invalid of [undefined, { ...context, projectId: 'other' },
+      { ...context, externalId: 'QA-2' }, { ...context, attemptId: 'try.2' }]) {
+      write({ ...draft, context: invalid })
+      assert.equal((await assist(['create', 'wrong', file], 1)).ok, false)
+    }
+    assert.deepEqual((await assist(['list'])).tasks, [])
+    write({ ...draft, context })
+    assert.equal((await assist(['create', 'one', file])).status, 'pending')
+    assert.equal((await assist(['hold', 'one', '1', 'private-reason'])).status, 'held')
+    write(event)
+    assert.equal((await qa('record', [file])).recorded, true)
+    assert.equal((await qa('record', [file])).recorded, false)
+    write({ ...event, reason: 'occupied' })
+    assert.equal((await qa('record', [file], 1)).ok, false)
+    write({ ...event, id: 'read-2', body: 'private-body' })
+    assert.equal((await qa('record', [file], 1)).ok, false)
+    const live = await qa('recap')
+    assert.equal(live.source, 'live')
+    assert.equal(live.archived, false)
+    assert.equal(live.handoff.current.status, 'held')
+    assert.equal((await qa('status')).running, true)
+    assert.doesNotMatch(JSON.stringify(live), /private-|collab-control-|私有请求|127\.0\.0\.1/)
+  } finally {
+    ended = await qa('end')
+  }
+  assert.ok(ended.ok && ended.ended && ended.archived)
+  assert.equal(ended.running, false)
+  assert.deepEqual(ended.openRounds, ['one'])
+  await assert.rejects(fetch(started.url + '/api/state'))
+  const recap = await qa('recap')
+  assert.ok(recap.ok)
+  assert.equal(recap.source, 'archive')
+  assert.equal(recap.planSha, planSha)
+  assert.doesNotMatch(JSON.stringify(recap), /private-|collab-control-|私有请求|127\.0\.0\.1/)
+  assert.equal(recap.events.length, 1)
+  assert.equal(recap.starts, 1)
+  assert.deepEqual(recap.reasons, { missing: 1 })
+  const { at, ...recorded } = recap.events[0]
+  assert.ok(Number.isSafeInteger(at) && at > 0)
+  assert.deepEqual(recorded, event)
+  const { current, rounds, summary } = recap.handoff
+  assert.deepEqual(summary.openRounds, ['one'])
+  assert.equal(rounds.length, 1)
+  assert.equal(current.id, 'one')
+  assert.equal(current.status, 'held')
+  assert.ok(Number.isSafeInteger(current.blockedMs) && current.blockedMs > 0)
+  assert.equal(summary.holdOrReturnMs, current.blockedMs)
+  assert.equal((await qa('end')).archived, true)
+  write({ ...event, id: 'read-3' })
+  assert.equal((await qa('record', [file], 1)).ok, false)
+  assert.equal((await qa('start', plan, 1)).ok, false)
+  assert.deepEqual(await qa('recap'), recap)
+  assert.equal((await cli('status')).url, ordinary.url)
+  assert.deepEqual((await cli(['assist', 'list'])).tasks, [])
+  assert.equal(existsSync(opens), false)
+})
+
+test('未绑定计划也能静默启动，错尝试号不能结束本次服务', async (t) => {
+  const { cli, opens } = fixture(t)
+  const qa = (verb: string, runId = 'try-1', code = 0) =>
+    cli(['qa', verb, 'QA-2', runId], code, { COLLAB_OPEN: undefined })
+  try {
+    const both = await Promise.all([qa('start'), qa('start')])
+    const [started, reused] = both
+    assert.equal(started.url, reused.url)
+    assert.notEqual(started.started, reused.started)
+    assert.ok(started.ok && started.running)
+    assert.equal((await qa('end', 'try-2', 1)).ok, false)
+    assert.equal((await qa('status')).url, started.url)
+    assert.equal(existsSync(opens), false)
+    writeFileSync(join(started.exchange, 'private-unknown.task.json'), JSON.stringify({
+      from: 'muse', title: 'private-title', body: 'private-body'
+    }))
+    const view = await cli(['--qa-run', 'QA-2/try-1', 'assist', 'list'])
+    assert.deepEqual(view.tasks, [])
+  } finally {
+    await qa('end')
+  }
+  const closed = await qa('recap')
+  assert.deepEqual(closed.handoff.rounds, [])
+  assert.ok(closed.workspace.issues > 0)
+  assert.doesNotMatch(JSON.stringify(closed), /private-/)
+})
+
+test('只停服务允许原号恢复，结束测试不可恢复，损坏记录不能接管旧账本', async t => {
+  const { cli } = fixture(t)
+  const qa = (verb: string, code = 0) => cli(['qa', verb, 'QA-3', 'run'], code)
+  const first = await qa('start')
+  const target = { COLLAB_HOME: first.home, COLLAB_EXCHANGE: first.exchange }
+  try {
+    assert.equal((await cli('stop', 0, target)).running, false)
+    assert.equal((await qa('status')).ended, false)
+    assert.equal((await qa('start')).started, true)
+    assert.equal((await qa('recap')).starts, 2)
+  } finally { await qa('end') }
+  assert.equal((await cli('start', 1, target)).ok, false)
+  writeFileSync(join(first.home, 'private', 'qa.sqlite'), '')
+  assert.match((await qa('start', 1)).error, /不能接管/)
 })
 
 test('无关端口被占用时启动失败，不收取文件，不停止其他进程', async (t) => {

@@ -1,28 +1,88 @@
-# 本机操作手册
+# Agent Collab 调用手册
 
-[首次安装](../README.md#start) · [外部调用](#control) · [双端自检](#clients) · [Bark 提醒](#bark) · [工作区](#workspace) · [查进度](#status) · [恢复原单](#return) · [建单及文件协议](#files) · [后台投递](#assist) · [委托签收](#receipt) · [异常与备份](#faults)
+| 目的 | 入口 |
+| --- | --- |
+| 默认测试流程 | [三段提示、启停与复盘](#qa-run) · [提醒](#bark) · [异常与备份](#faults) |
+| 查任务 | [进度](#status) · [待办](#inbox) · [原单追溯](#trace) · [导出](#export) · [中断恢复](#return) |
+| 准备交接 | [QA 报告草稿](#handoff) · [关联原单](#linked) · [材料清单与补交](#materials) · [文件协议](#files) |
+| 交付与验收 | [后台投递](#assist) · [登记进度](#progress) · [独立复核](#independent) · [签收](#receipt) · [退补](#rounds) |
+| 普通工作台 | [安装](../README.md#start) · [其他程序调用](#control) · [双端检查](#clients) · [目录与端口](#workspace) |
 
-[需要我处理](#inbox) · [关联原单](#linked) · [多文件交接](#materials) · [独立复核](#independent) · [登记进度](#progress) · [只读查询与导出](#export) · [按原单追溯](#trace) · [QA 交接草稿](#handoff) · [退补和下一轮](#rounds)
+<a id="qa-run"></a>
+
+## 三段提示启动测试，交给 Dot 结束和 AI 复盘
+
+用户只分发三份提示，叫停时告诉 Dot「结束测试」。下文按角色与触发条件选择命令。无需构建管理页或启动定时任务。
+
+### 负责人默认生成三段提示
+
+从同级 `yakusokux-qa` 仓根按 `v2/README.md#prompts` 调用。先核[安装](../README.md#start)、原单、旧回执和授权。旧工作区已有交接就回原处查证，专用工作区不导入旧单。
+
+```sh
+npm --silent --prefix v2 run prompts -- --task-id QA-17 --run-id try-02 --scope 前台移动端详情
+```
+
+QA 负责核对角色、工作区和启停命令，再把三段文字交给用户。助手使用的 Node 24 版本偏旧时，协作入口会尝试本机 nvm 已安装的 [.nvmrc](../.nvmrc) 版本，不下载安装或改全局设置。
+
+**供程序调用。** QA 在内部调用 `node ../agent-collab/bin/agent-collab.mjs qa prompts -`。标准输入传以下公共字段，5 秒内关闭，最多 4096 个 UTF-16 码元。也可用 UTF-8 JSON 文件路径代替 `-`。返回 `dot`、`muse`、`puse`，不启动、不建单、不派发。
+
+```json
+{"taskId":"QA-17","runId":"try-02","scope":"前台移动端详情"}
+```
+
+编号区分大小写，限 1 至 64 位，英数开头，可含点、短横线和下划线。`scope` 是 1 至 120 字的公共标签。原单有独立计划摘要可加 `planSha`，限 64 位小写十六进制。不要传报告或 `--handoff`。负责人核准每段的可见内容，独立复核人不得提前看到结果。
+
+### Dot 启动，Muse 接续
+
+```sh
+node ../agent-collab/bin/agent-collab.mjs qa start QA-17 try-02
+node ../agent-collab/bin/agent-collab.mjs qa status QA-17 try-02
+node ../agent-collab/bin/agent-collab.mjs --qa-run QA-17/try-02 assist find --project-id yakusokux-qa --external-id QA-17 --attempt-id try-02 --trace
+```
+
+1. Dot 执行第一条。已指定计划时照提示带 `--plan-sha`，重入必须一致。首次启动自动核对运行环境、工作区、账本和端口，不开浏览器。先核通知授权。未获准时在调用进程移除 `COLLAB_BARK_REPO` 和 `COLLAB_BLOCKED_AFTER`，获准时可沿用[提醒配置](#bark)。两端检查 `ok`、`running`、`listening`、`paused`、`issues`、`planSha` 和 `bark`。服务就绪不证明助手可用或有业务权限。
+2. Muse 有同机命令权限时用第二条查状态。尚未就绪就保留原单，禁止另启。仅能读写共享区时走本轮 `exchange` 的[文件协议](#files)，由 Dot 核对回执。只开放获准的本轮目录。Puse 通过 Muse 原生互联，不登记为第三个工作台角色。未确认收到的消息保持未知。
+3. Dot 与能执行命令的 Muse 先用第三条查重。手册后文的 `assist` 命令均在它前面加 `--qa-run QA-17/try-02`。本轮通过 `assist create` 或获准的 `qa-apply` 建单，必须附[关联上下文](#linked)，`projectId=yakusokux-qa`，`externalId=QA-17`，`attemptId=try-02`。普通 `.task.json` 不支持关联，专用工作区拒绝直接投件。只有文件权限时，按已建单的输入、结果和回执协议交付。已绑定访次计划时，专用入口的 `observe` 草稿与执行还要带相同计划摘要。普通手写单只能核编号，问题和计划仍由原单核实。交接、网页投递、审批、复算和业务判定分别按原权限执行。
+
+每次使用同一本机账户及基础目录，默认 `~/AgentCollab`。如自定义，在所有命令的子命令前带同一个 `--home` 基础目录，或统一设置 `COLLAB_HOME`。专用实例使用 `qa-runs/<编号组合摘要>/` 下的独立工作区和自动分配的端口。不要把返回的子目录 `home` 再用作基础目录。`qa` 和 `--qa-run` 不接收 `--port` 或 `--exchange`。运行中重复启动返回 `started=false`，不会重复收发。身份与权限依赖本机和原单，角色字段不认证操作者。
+
+### 只补充交接记录未覆盖的工程事件
+
+AI 优先使用任务历史与[交接诊断](#trace)。例如 Muse 收到 Puse 的原生回执，或 Dot 遇到现场权限不足，可由观察方在私有临时目录准备事件文件。无需用户填表。
+
+```json
+{"id":"muse-review-01","actor":"muse","event":"review-received","ref":"evidence-03"}
+```
+
+```sh
+node ../agent-collab/bin/agent-collab.mjs qa record QA-17 try-02 event.json
+```
+
+`id` 在本次尝试内唯一，重复同内容返回 `recorded=false`，内容不同拒绝。`actor` 只填实际登记者 `dot` 或 `muse`。`ref` 可选，和 `id` 都用中性编号。代录时引用收到的回执并在原单标明转述。`event` 可选 `ready`、`started`、`collected`、`review-requested`、`review-received`、`blocked`、`resumed`、`completed`、`cleanup`、`unverified`。可选 `reason` 取 `environment`、`permission`、`occupied`、`missing`、`version`、`tool`、`delivery`、`approval` 或 `unknown`。不要填正文、账号、地址或凭据。记录不会代签、触发业务动作或解除阻塞。
+
+### 收到「结束测试」或要求复盘
+
+```sh
+node ../agent-collab/bin/agent-collab.mjs qa end QA-17 try-02
+node ../agent-collab/bin/agent-collab.mjs qa recap QA-17 try-02
+```
+
+- **用户叫停时**，Dot 停新动作，通知 Muse 停手并转告 Puse，保留在途、待审和未确认项。Dot 在本机执行第一条，无需等齐回执。程序不监听聊天。核 `ended=true` 和 `running=false`，另查 `archived`、`openRounds` 和 `workspace`。有异常先查同号 `qa status`，必要时重试同号 `qa end`，禁止按端口杀进程。只停本次服务，不停止其他尝试、普通工作台、远端测试或设备。清场和远端终态由各自责任人回报。
+- **暂时中断**可在核准后由 Dot 用原参数恢复。普通 `stop` 或页面停服只关闭进程。`qa end` 表示本次结束，同号不可重开或补记，迟到回执留原单。不为补证改尝试号。停服前最后一次已观察的交接状态可能不含在途文件，未收齐不能算完成。备份包含本次完整目录及 `private/qa.sqlite`，见[异常与备份](#faults)。
+- **只要求复盘**时 AI 直接执行第二条，不要先启停。`source=live` 查当前快照，`archive` 在结束后离线查封存记录，`missing` 表示未能封存。`archived=true` 只说明留存了快照。按 `handoff.asOf` 核截止时间，`handoff.current` 是当时的下一步，不能据此恢复测试。核 `workspace.issues` 和各轮 `gaps`、`diagnostics`、`holds`、`supplement`，区分错版、读取、重复操作、退补和审批等待。`holdOrReturnMs` 只合并已登记的暂停与退补等待区间，缺证为 `null`。`events` 的时间是本机登记时间，`reasons` 统计阻塞和待核的报告次数，不能据此推定根因或实际停工时长。
+- AI 对照 QA 原单、同次测试报告、资源记录与原生回执，分别给出工程问题、证据和未核项、造成的等待或返工、建议改哪一步及下次如何量化验证。优先处理可避免的重复工作，保留必要审核。业务结论单列。`recap` 不含私有备注、报告正文或文件路径，详细依据按原授权回查。
 
 <a id="control"></a>
 
-## 从命令行或其他项目调用
+## 可选的普通工作台
 
-Windows 和 macOS 共用 [CLI 入口](../bin/agent-collab.mjs)。需要按[首次安装](../README.md#start)准备依赖和页面。在工作台根目录执行 `node bin/agent-collab.mjs --help` 查看参数，`node bin/agent-collab.mjs assist --help` 查看任务命令。用 npm 时可写成 `npm run collab -- status`。外部程序直接用 Node 和参数数组调用入口，便于解析输出。
-
-下例在与 `agent-collab` 同级的另一个项目里运行。PowerShell 和 macOS 终端都能使用 `$HOME`。命令提示符请换成 `%USERPROFILE%`。示例使用新的练习工作区。已有任务请换回原目录和配置。每次检查返回值，失败就先查看原因。
+本节只用于普通工作区。在 [CLI](../bin/agent-collab.mjs) 的子命令前指定[工作区参数](#workspace)。查帮助用 `--help` 或 `assist --help`。普通服务需要 `npm run build`。QA 专用测试沿用[同号启停](#qa-run)，不可照搬普通启停命令。
 
 ```sh
-node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" --port 47832 doctor
-node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" --port 47832 start --no-open
-node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" status
-node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" assist list
-```
-
-用完后停止该工作区。要处理原任务时再用原配置启动。
-
-```sh
-node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" stop
+node bin/agent-collab.mjs doctor
+node bin/agent-collab.mjs start --no-open
+node bin/agent-collab.mjs status
+node bin/agent-collab.mjs stop
 ```
 
 | 命令 | 行为与判断 |
@@ -34,13 +94,11 @@ node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" stop
 | `stop` | 关闭本工作区的网页接口、事件流、文件监听和数据库，已停止时可重复执行。不会关闭 Dot 或 Muse，不删除任务或解除暂停 |
 | `assist` | `schema` 可离线运行。其他命令先核对工作区，再连接实际端口。[建单](#files)、[查询](#status)、[分步交接](#assist)各用独立命令。按 `status`、`version` 和 `next` 判断操作结果 |
 
-**管理页。** `start`、`run` 和双击启动脚本在新服务就绪后，请系统默认浏览器打开一次实际监听地址。自检失败、单独执行 `doctor` 或复用服务时不打开。macOS 会请求在后台打开，浏览器仍可能切换标签。外部程序需要静默运行时加 `--no-open`，或设置环境变量 `COLLAB_OPEN=0`。打开失败时服务仍会运行，`start` 在 JSON 中返回 `browserWarning`，`run` 在终端提示。按 `url` 手动打开即可，无需重启。
+新服务就绪后 `start`、`run` 和双击脚本默认打开实际 `url`，可能切换标签。静默时用 `--no-open` 或 `COLLAB_OPEN=0`。`browserWarning` 表示开页失败，服务仍在运行。页面「停止服务」只停止当前实例。关闭标签页不会停服，未提交的草稿只保留在原页面。
 
-**从页面停服。** 选择「停止服务」并确认，只停止打开确认框时连接的实例。已连接的管理页会显示停服提示并停止自动重连，未提交的文字只留在原页面。关闭标签页不会停服。用原配置重启后可在同一地址点「重新连接」。若分配了新端口，请使用新的 `url`。如未确认是否停止，请用同一工作区的 `status` 核对 `running`。
+`doctor`、`start`、`status`、`stop` 返回 JSON。退出码非零或缺少有效输出时检查 `error`、`checks`、`clients`。后台启动等待就绪约 20 秒，开页另等最多约 5 秒。超时先查 `status`，切勿按端口结束进程。旧服务无控制通道时回原终端按 `Ctrl+C`。
 
-**返回约定。** `doctor`、`start`、`status`、`stop` 向标准输出写一个 JSON 对象。成功退出码为 0。非零退出码、无输出或无法解析时停止后续步骤，核对 `error`、`checks` 中的失败项和 `clients`。后台启动等待服务就绪约 20 秒，调用浏览器另等最多约 5 秒。超时或控制通道断开时先查 `status`，切勿按端口结束进程。旧版服务没有控制通道时，在原终端按 `Ctrl+C` 正常退出再升级。
-
-**检查范围。** `localReady` 表示本机启动条件，`clientsRequired` 表示本次是否要求双端就绪，`clientsReady` 表示本次观察是否全部合格。存在未合并的 SQLite 事务日志时，完整账本检查留到正式开库。只读检查不能证明 Windows 目录的所有写权限、助手的文件权限或磁盘后续写入一定成功。实际启动仍会争用端口与独占锁。已有异常按[恢复流程](#return)处理。
+`localReady` 表示本机条件，`clientsRequired` 和 `clientsReady` 表示是否要求、是否通过双端检查。未合并的 SQLite 日志在开库时再核。只读检查不保证实际写权限、端口及锁始终可用。
 
 <a id="clients"></a>
 
@@ -52,24 +110,7 @@ node ../agent-collab/bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" stop
 - **外部程序**需自行取得已授权的现场观察。把一个 UTF-8 JSON 对象写入标准输入，5 秒内关闭输入流。字段名不能重复，总长上限 4096 个 UTF-16 码元。`checkedAt` 为实际观察时的 Unix 毫秒时间，不能在未来，核验时距今须小于 120 秒。不要在转发时刷新旧时间。
 - `dot` 和 `muse` 各自提供六个布尔值，依次是已打开 `open`、已登录正确账号 `loggedIn`、专用会话 `dedicated`、留在后台 `background`、已空闲 `idle`、实际输入为空 `empty`。两端全部为 `true` 才通过。未知可省略或填 `false`。不要传账号、会话地址、草稿、Cookie 或令牌。
 
-下面演示已使用 Execa 的外部 Node.js 项目如何接收刚完成的双端观察并启动。`entry` 传入 `bin/agent-collab.mjs` 的绝对路径，`home` 传工作区绝对路径。观察对象只来自本人或可信的观察程序。无此能力时使用交互模式。
-
-```js
-import { execaNode } from 'execa'
-
-export async function startCollab(entry, home, observation) {
-  const { exitCode, stdout } = await execaNode(entry,
-    ['--home', home, '--port', '0', 'start', '--clients', '--no-open'],
-    { input: JSON.stringify(observation), reject: false, timeout: 30000 })
-  const report = JSON.parse(stdout)
-  if (exitCode !== 0 || !report.ok || !report.clientsReady || !report.running || !report.listening) {
-    throw new Error(report.error ?? JSON.stringify([report.checks, report.clients]))
-  }
-  return report
-}
-```
-
-取回 `report` 后比对 `exchange` 和 `url`。同一调用方再传 `['--home', home, 'status']` 查询，或传 `['--home', home, 'stop']` 停止。外部程序只清理自己启动且负责维护的实例。`started=false` 时保留原服务。取得启动结果后客户端可能随时被占用，投递仍须做[两次现场核对](#assist)。
+外部程序用参数数组调用，核对 `exchange` 和 `url`。只清理自己负责启动的普通实例，`started=false` 时保留原服务。投递仍要做[两次现场核对](#assist)。
 
 <a id="bark"></a>
 
@@ -81,29 +122,16 @@ export async function startCollab(entry, home, observation) {
 
 ### 只演练提醒，不通知手机
 
-在独立工作区试用时，可用 `--bark-dry-run` 检查本人审核、超时和重启去重。此选项只模拟提醒，建单、收件及状态变化仍会写入本机。以下示例在项目根目录运行，使用系统分配的端口。
+在隔离的普通工作区用 `start --bark-dry-run --blocked-after 180`。确认 `bark.dryRun=true` 后，建虚构文本单并暂停。到期查 `status`，应见 `kind=blocked`、`source=workspace`、`state=simulated`，没有 `runId`。同配置重开后同次暂停的 `latest.at` 不变。
 
-```sh
-node bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" --port 0 doctor --bark-dry-run
-node bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" --port 0 start --bark-dry-run --blocked-after 180
-```
-
-启动后先确认 `ok=true` 和 `bark.dryRun=true`。打开返回的 `url`，用虚构内容[建一张文本单](#files)。在页面暂停该单，等满 180 秒，执行下方第一条命令查看 `bark.latest`。应看到 `kind=blocked`、`source=workspace` 和 `state=simulated`，没有 `runId`。演练结束后再执行第二条命令。按相同配置重开时，仍处于原暂停的任务不会重复触发，`latest.at` 保持不变。
-
-```sh
-node bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" status
-node bin/agent-collab.mjs --home "$HOME/AgentCollab-Trial" stop
-```
-
-- 演练不调用 GitHub CLI 或 Bark，即使环境中配置了 `COLLAB_BARK_REPO`。同一条命令不能同时指定 `--bark` 和 `--bark-dry-run`。`run` 也支持演练。
-- 演练和真实提醒分别使用 `private/reminders.dry-run.json` 和 `private/reminders.json`。两份记录互不抵扣。切回真实模式时，仍待审核或已超时的任务可能立即触发通知。先检查原单。
-- 启动请求与运行中实例的提醒模式、目标仓库或阈值不同，启动会失败，**原服务保持原配置**。先查 `status`，核对实例后再决定是否停止。单独执行 `doctor` 可以检查运行中实例，不会切换模式。
+- `start`、`run`、`doctor` 的 `--bark-dry-run` 屏蔽环境中的真实仓库，不能和 `--bark` 同传。演练仍写本地任务，提醒记录为 `private/reminders.dry-run.json`。真实提醒用 `private/reminders.json`，切回时已超时的任务可能立即触发。
+- 已运行实例的提醒模式、仓库或阈值不一致时，启动失败且保留原配置。先查实际状态，`doctor` 不切换模式。
 
 ### 启用真实提醒与停止
 
 1. 在自己控制的 GitHub 仓库默认分支保留 [bark.yml](../.github/workflows/bark.yml) 和 [bark.mjs](../scripts/bark.mjs)，启用 Actions。在仓库的 Settings → Secrets and variables → Actions → Repository secrets 配置 `BARK_URL_AND_KEY`，值为 `https://api.day.app/{key}`，将大括号及其中内容替换为设备密钥。不要把值复制到命令、项目配置或任务里。
 2. 在工作台所在电脑安装 [GitHub CLI](https://cli.github.com/)，用 `gh auth status` 核对当前账号。需要能读取该工作流并触发 [workflow_dispatch](https://cli.github.com/manual/gh_workflow_run)。自检只查工作流是否启用，不能代替发送权限、Secret 正确性和手机送达测试。
-3. 把下方 `OWNER/REPO` 替换为目标仓库。每次启动沿用工作区参数。`doctor` 不会发送提醒。启动会检查原有任务，仍在等待且已超过时限时可以直接提醒。
+3. QA 专用模式在获准后通过本次进程环境配置 `COLLAB_BARK_REPO` 和 `COLLAB_BLOCKED_AFTER`，仍由 Dot 执行 `qa start`。以下命令仅供普通工作区。把 `OWNER/REPO` 替换为目标仓库。`doctor` 不会发送提醒。启动会检查原有任务，仍在等待且已超过时限时可以直接提醒。
 
 ```sh
 node bin/agent-collab.mjs doctor --bark OWNER/REPO
@@ -269,14 +297,14 @@ node bin/agent-collab.mjs assist find --project-id p1 --external-id ref-101 --at
 
 由 Agent Collab 负责转换与交接校验，`yakusokux-qa` 负责独立核验和业务判定。适用 QA v2 的 `observe` 和 `business` 完整 JSON 报告及同次投影。`--handoff` 文本含判定，最多列 16 个待核项，只用于定位。要核对某个 `#/results/…` 指针，回到同次完整报告。不要把摘要当建单文件、无答案输入或全部待核项。
 
-**准备条件。** 使用支持 `assist qa-draft --help` 的 CLI 和同版的本机工作台。工作台需要运行，以便核对已有轮次。无需启动 QA 服务或打开客户端。按[外部调用](#control)指定原工作区，切勿为绕开既有任务另开空工作区。隔离演练另用临时工作区和合成文件。只用获准向接收方开放的脱敏文件，放在仓外独立目录中，避开 `private` 和 `exchange`。两个文件参数是相对 `--root` 的路径，沿用[文件限制](#materials)。
+**准备条件。** 先按[原单与尝试号](#qa-run)核实 Dot 已启动的专用服务和 CLI 版本。下例属于 `sim-1/try-1`。普通旧单只回原工作区核对，不另开空工作区。隔离演练另用临时工作区和合成文件。只用获准向接收方开放的脱敏文件，放在仓外独立目录中，避开 `private` 和 `exchange`。两个文件参数是相对 `--root` 的路径，沿用[文件限制](#materials)。
 
 **交接前先复算。** 由 QA 按 `yakusokux-qa/v2/README.md#report-replay` 使用原 QA 版本、同次投影、原命令和参数离线复算完整报告，核实原单范围和判据。即使 `reportCheck=matched`，也只确认文件与给定摘要相符。仅查进度或原件不齐时先[追溯原单](#trace)。
 
 **第一步，只查证和拟稿。** 以下从 QA 仓根调用，先用原单登记值替换示例参数。`PROJECTION_SHA256` 和 `REPORT_SHA256` 分别取原单事先独立留存的投影和完整报告摘要，均为 64 位小写十六进制值。不要用待核文件现算的值自证，也不要从待核报告抄取预期投影摘要。原单号、尝试号和范围同样独立给出。
 
 ```sh
-node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection.json --root ../qa-private --external-id sim-1 --attempt-id try-1 --projection-sha256 PROJECTION_SHA256 --report-sha256 REPORT_SHA256 --scope business:mobile --from dot --material-version v1 --max-rounds 2
+node ../agent-collab/bin/agent-collab.mjs --qa-run sim-1/try-1 assist qa-draft report.json projection.json --root ../qa-private --external-id sim-1 --attempt-id try-1 --projection-sha256 PROJECTION_SHA256 --report-sha256 REPORT_SHA256 --scope business:mobile --from dot --material-version v1 --max-rounds 2
 ```
 
 | 参数 | 核对方式 |
@@ -303,7 +331,7 @@ node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection
 **第三步，仅在本人审核同意后写入。** 仅适用于 `create` 和 `supply`。使用上一步的原参数，把 `qa-draft` 改成 `qa-apply` 并加 `--reviewed REVIEW_HASH`。`REVIEW_HASH` 替换为本人已核对的 `reviewHash`，不要将两步串为自动执行。不要将预览输出整份交给 `assist create`。
 
 ```sh
-node ../agent-collab/bin/agent-collab.mjs assist qa-apply report.json projection.json --root ../qa-private --external-id sim-1 --attempt-id try-1 --projection-sha256 PROJECTION_SHA256 --report-sha256 REPORT_SHA256 --scope business:mobile --from dot --material-version v1 --max-rounds 2 --reviewed REVIEW_HASH
+node ../agent-collab/bin/agent-collab.mjs --qa-run sim-1/try-1 assist qa-apply report.json projection.json --root ../qa-private --external-id sim-1 --attempt-id try-1 --projection-sha256 PROJECTION_SHA256 --report-sha256 REPORT_SHA256 --scope business:mobile --from dot --material-version v1 --max-rounds 2 --reviewed REVIEW_HASH
 ```
 
 应用时重新读取、校验同一批字节，并复查工作区实例、修订号和轮次。文件、参数、任务进度或实例改变时重新拟稿并核对。`reviewHash` 仅用于检测变化，不是身份凭据。写入后核对 `id`、`version`、`status`、`affected`、`issues`。响应不明时先查原单，不重投。后续仍按原流程决定投递、开放与签收。每份交付文件使用实际交付字节的摘要。
@@ -315,7 +343,7 @@ node ../agent-collab/bin/agent-collab.mjs assist qa-apply report.json projection
 先查[同次最新轮](#qa-existing)。原单已退补且还有轮次时，保留原方向和尝试号，换材料版号，去掉 `--supply-to` 及补件编号，用 `--after` 指向紧邻退补单。CLI 和服务均应更新，确认 `qa-draft --help` 列出 `--new-review`。以下用合成编号示意。
 
 ```sh
-node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection.json --root ../qa-private --external-id sim-1 --attempt-id try-1 --projection-sha256 PROJECTION_SHA256 --report-sha256 REPORT_SHA256 --scope business:mobile --from dot --material-version v2 --after round-01
+node ../agent-collab/bin/agent-collab.mjs --qa-run sim-1/try-1 assist qa-draft report.json projection.json --root ../qa-private --external-id sim-1 --attempt-id try-1 --projection-sha256 PROJECTION_SHA256 --report-sha256 REPORT_SHA256 --scope business:mobile --from dot --material-version v2 --after round-01
 ```
 
 `action=check-return` 只核对，`id / version / round / materialVersion` 属于原单，`context` 是下一轮关联字段。没有 `reviewHash`、题面或附件，不能用 `qa-apply` 执行。`reportCheck` 仍只核本地候选报告。
@@ -372,7 +400,7 @@ node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection
 **两件都缺且准备分次补交时**，先核清两个实际缺件的编号及来源。预览和写入首件前都会检查是否还有另一个与 `--from` 同来源的实际缺件，并把两件的字节数连同原单已有文件合计，整单限 16 MiB。不会自动替另一件选编号。若原单清单或容量不允许补齐，保留原单，回到交付约定核实。旧版已存的半对材料也不会被自动撤销或改配。已经交齐的报告和投影若因新增访次需要换版，走[退补或续轮](#rounds)。
 
 ```sh
-node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection.json --root ../qa-private --external-id sim-1 --attempt-id try-1 --projection-sha256 PROJECTION_SHA256 --report-sha256 REPORT_SHA256 --scope business:mobile --from dot --material-version v1 --supply-to legacy --report-key K7 --projection-key m3
+node ../agent-collab/bin/agent-collab.mjs --qa-run sim-1/try-1 assist qa-draft report.json projection.json --root ../qa-private --external-id sim-1 --attempt-id try-1 --projection-sha256 PROJECTION_SHA256 --report-sha256 REPORT_SHA256 --scope business:mobile --from dot --material-version v1 --supply-to legacy --report-key K7 --projection-key m3
 ```
 
 1. **核对已交件。** 服务端在预览和实际写入前都比对私有账本、留存原字节、共享副本及本次同角色文件。上例 `verified` 应为 `["K7"]`，`slots` 只有 `m3`。先交投影同理。已有文件只核对，不重新发布，不把未验读的摘要或正文返回给调用方。
@@ -405,7 +433,9 @@ node ../agent-collab/bin/agent-collab.mjs assist qa-draft report.json projection
 
 <a id="files"></a>
 
-## 从其他项目投件
+## 普通建单与文件协议
+
+以下无关联的文本和直接投件示例仅适用于普通工作区。QA 专用服务用[关联建单](#linked)或[QA 交接草稿](#handoff)，不接收 `.task.json`。
 
 **建单只选一种方式。** 页面「新建任务」自动分配 `T-…` 编号。固定编号可用下列命令，或直接发布表中第一行的文件。带文件的任务从[材料清单](#materials)建单。
 
@@ -493,7 +523,7 @@ const output = { id, inputHash, materialHash, result }
 
 <a id="materials"></a>
 
-## v0.4　多文件交接与同版补交
+## 多文件交接与同版补交
 
 **先划定范围。** 使用与服务相同版本的 CLI。`assist schema` 无需启动服务，输出建单文件的 JSON Schema，兼容纯文本和材料单。指定 `pack`、`supply`、`expect` 可分别取材料建单、缺件补交、独立预期的格式。跨字段关系、文件和当前状态在运行时另行核对。
 
@@ -563,7 +593,7 @@ node bin/agent-collab.mjs assist supply pack-01 6 ../sample/supply.json --root .
 
 <a id="independent"></a>
 
-## v0.5　独立复核与签收
+## 独立复核与签收
 
 下例沿用上面的完整材料单。任务版本仅示意，每次先用 `assist show pack-01` 核对，出现暂停、在途写入、异常或版本变更就停下。材料操作成功后核对返回的 `status`、`version`、`issues`、`affected`。`next=stop` 不提供发送许可。
 
